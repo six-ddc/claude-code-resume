@@ -2,15 +2,24 @@ import { describe, expect, test } from 'bun:test'
 import {
   encodeCwd,
   stripDisplayTags,
+  unwrapPromptEnvelopes,
   tokenize,
   hasMatch,
   highlight,
   snippetAroundMatches,
   shortenCwd,
   buildRow,
+  buildCodexRow,
+  buildGeminiRow,
   readAllEntries,
   findClipboardArgv,
   findBatArgv,
+  resumeArgv,
+  resumeArgvFromTemplate,
+  protobufStrings,
+  agyHistoryConversationId,
+  agyTranscriptEntryMessages,
+  agyTranscriptEntryCwd,
   VERSION,
 } from '../src/claude-code-resume.ts'
 import { writeFile, mkdtemp, rm } from 'node:fs/promises'
@@ -130,7 +139,76 @@ describe('shortenCwd', () => {
   })
 })
 
+describe('unwrapPromptEnvelopes', () => {
+  test('unwraps unknown envelope tags (veeclaw-style)', () => {
+    expect(
+      unwrapPromptEnvelopes('<message sender="ou_abc" role="initiator" time="2026-07-30T09:42:28Z">你好</message>'),
+    ).toBe('你好')
+  })
+  test('keeps command chrome hidden', () => {
+    expect(unwrapPromptEnvelopes('<command-name>/compact</command-name>')).toBe('')
+    expect(unwrapPromptEnvelopes('<system-reminder>noise</system-reminder>')).toBe('')
+    expect(unwrapPromptEnvelopes('<tick>auto</tick>')).toBe('')
+  })
+  test('joins multiple envelopes, skipping chrome ones', () => {
+    expect(
+      unwrapPromptEnvelopes('<message>hi</message><system-reminder>x</system-reminder><message>again</message>'),
+    ).toBe('hi again')
+  })
+  test('unwraps nested fully-tagged content', () => {
+    expect(unwrapPromptEnvelopes('<outer><message>inner</message></outer>')).toBe('inner')
+  })
+  test('plain text has no envelopes', () => {
+    expect(unwrapPromptEnvelopes('just text')).toBe('')
+  })
+})
+
 describe('readAllEntries + buildRow', () => {
+  test('envelope-wrapped prompts surface instead of being dropped', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'claude-code-resume-test-'))
+    const file = join(dir, '00000000-0000-0000-0000-000000000005.jsonl')
+    const lines = [
+      JSON.stringify({ type: 'queue-operation' }),
+      JSON.stringify({
+        type: 'user',
+        message: { content: '<message sender="ou_abc" role="initiator" time="2026-07-30T09:42:28Z">你好</message>' },
+        cwd: '/Users/x/.veeclaw',
+        timestamp: '2026-07-30T09:42:29.000Z',
+      }),
+      // Empty last-prompt entries (as veeclaw writes them) must not
+      // shadow the envelope fallback.
+      JSON.stringify({ type: 'last-prompt', lastPrompt: '' }),
+    ]
+    await writeFile(file, lines.join('\n'), 'utf8')
+    try {
+      const entries = await readAllEntries(file)
+      const row = buildRow(entries, file, { mtimeMs: 1_000, birthtimeMs: 500, size: 10 }, false)
+      expect(row.firstPrompt).toBe('你好')
+      expect(row.title).toBe('你好')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('command-chrome-only sessions still produce no firstPrompt', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'claude-code-resume-test-'))
+    const file = join(dir, '00000000-0000-0000-0000-000000000006.jsonl')
+    const lines = [
+      JSON.stringify({
+        type: 'user',
+        message: { content: '<command-name>/compact</command-name>' },
+      }),
+    ]
+    await writeFile(file, lines.join('\n'), 'utf8')
+    try {
+      const entries = await readAllEntries(file)
+      const row = buildRow(entries, file, { mtimeMs: 1_000, birthtimeMs: 500, size: 10 }, false)
+      expect(row.firstPrompt).toBe('')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   test('parses a tiny session file and produces a row', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'claude-code-resume-test-'))
     const file = join(dir, '00000000-0000-0000-0000-000000000001.jsonl')
@@ -161,6 +239,8 @@ describe('readAllEntries + buildRow', () => {
         true,
       )
       expect(row.sessionId).toBe('00000000-0000-0000-0000-000000000001')
+      expect(row.agent).toBe('claude')
+      expect(row.agentLabel).toBe('claude')
       // Title precedence: agentName > customTitle > aiTitle > summary >
       // firstPrompt — so summary wins here.
       expect(row.title).toBe('a summary')
@@ -240,6 +320,178 @@ describe('readAllEntries + buildRow', () => {
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('multi-agent row builders', () => {
+  function varint(n: number): number[] {
+    const out: number[] = []
+    while (n >= 0x80) {
+      out.push((n & 0x7f) | 0x80)
+      n = Math.floor(n / 0x80)
+    }
+    out.push(n)
+    return out
+  }
+
+  function protoString(field: number, text: string): number[] {
+    const body = Array.from(new TextEncoder().encode(text))
+    return [...varint((field << 3) | 2), ...varint(body.length), ...body]
+  }
+
+  test('protobufStrings extracts nested UTF-8 strings from agy-style blobs', () => {
+    const nested = protoString(1, 'assistant reply')
+    const nestedBytes = new Uint8Array(nested)
+    const blob = new Uint8Array([
+      ...varint(8),
+      ...varint(14),
+      ...protoString(2, 'hello agy'),
+      ...varint((3 << 3) | 2),
+      ...varint(nestedBytes.length),
+      ...nestedBytes,
+    ])
+
+    expect(protobufStrings(blob)).toContain('hello agy')
+    expect(protobufStrings(blob)).toContain('assistant reply')
+  })
+
+  test('agyHistoryConversationId falls back from workspace to last conversation id', () => {
+    const workspaceToId = new Map([['/repo', 'agy-session-id']])
+    expect(agyHistoryConversationId({ display: 'hi', workspace: '/repo' }, workspaceToId)).toBe('agy-session-id')
+    expect(agyHistoryConversationId({ conversationId: 'explicit-id', workspace: '/repo' }, workspaceToId)).toBe('explicit-id')
+  })
+
+  test('agyTranscriptEntryMessages maps brain transcript model content to assistant', () => {
+    const user = agyTranscriptEntryMessages({
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      created_at: '2026-01-01T00:00:00Z',
+      content: '<USER_REQUEST>\nhi\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>',
+    })
+    const assistant = agyTranscriptEntryMessages({
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-01-01T00:00:01Z',
+      content: 'hello from agy',
+    })
+
+    expect(user).toEqual([{ role: 'user', text: 'hi', timestamp: '2026-01-01T00:00:00Z' }])
+    expect(assistant).toEqual([{ role: 'assistant', text: 'hello from agy', timestamp: '2026-01-01T00:00:01Z' }])
+  })
+
+  test('agyTranscriptEntryCwd extracts quoted Cwd from brain tool calls', () => {
+    expect(agyTranscriptEntryCwd({
+      tool_calls: [{
+        name: 'run_command',
+        args: { Cwd: '"/Users/me/project"' },
+      }],
+    })).toBe('/Users/me/project')
+  })
+
+  test('buildCodexRow extracts metadata and transcript text', () => {
+    const file = '/tmp/rollout-2026-01-01T00-00-00-019e0000-0000-7000-8000-000000000001.jsonl'
+    const entries = [
+      {
+        type: 'session_meta',
+        timestamp: '2026-01-01T00:00:00.000Z',
+        payload: {
+          id: '019e0000-0000-7000-8000-000000000001',
+          cwd: '/repo',
+          git: { branch: 'main' },
+        },
+      },
+      {
+        type: 'turn_context',
+        payload: { model: 'gpt-test' },
+      },
+      {
+        type: 'event_msg',
+        timestamp: '2026-01-01T00:01:00.000Z',
+        payload: { type: 'user_message', message: 'implement codex support' },
+      },
+      {
+        type: 'event_msg',
+        timestamp: '2026-01-01T00:02:00.000Z',
+        payload: { type: 'agent_message', message: 'done' },
+      },
+    ]
+    const row = buildCodexRow(
+      entries,
+      file,
+      { mtimeMs: 1, birthtimeMs: 1, size: 100 },
+      true,
+      new Map(),
+    )
+    expect(row.agent).toBe('codex')
+    expect(row.sessionId).toBe('019e0000-0000-7000-8000-000000000001')
+    expect(row.title).toBe('implement codex support')
+    expect(row.cwd).toBe('/repo')
+    expect(row.branch).toBe('main')
+    expect(row.agentSetting).toBe('gpt-test')
+    expect(row.messageCount).toBe(2)
+    expect(row.body).toContain('implement codex support')
+    expect(row.lastActivity).toBe(Date.parse('2026-01-01T00:02:00.000Z'))
+  })
+
+  test('buildGeminiRow extracts project-scoped session metadata', () => {
+    const row = buildGeminiRow(
+      {
+        meta: {
+          sessionId: '11111111-1111-4111-8111-111111111111',
+          startTime: '2026-01-01T00:00:00.000Z',
+          lastUpdated: '2026-01-01T00:03:00.000Z',
+          kind: 'main',
+        },
+        messages: [
+          { role: 'user', text: 'hello gemini', timestamp: '2026-01-01T00:01:00.000Z' },
+          { role: 'assistant', text: 'hi', timestamp: '2026-01-01T00:02:00.000Z' },
+        ],
+      },
+      '/tmp/session.jsonl',
+      '/repo',
+      { mtimeMs: 1, birthtimeMs: 1, size: 200 },
+      true,
+    )
+    expect(row.agent).toBe('gemini')
+    expect(row.sessionId).toBe('11111111-1111-4111-8111-111111111111')
+    expect(row.title).toBe('hello gemini')
+    expect(row.cwd).toBe('/repo')
+    expect(row.messageCount).toBe(2)
+    expect(row.lastActivity).toBe(Date.parse('2026-01-01T00:03:00.000Z'))
+  })
+})
+
+describe('resumeArgv', () => {
+  test('maps each agent to its native resume command', () => {
+    const env = {}
+    expect(resumeArgv('claude', 's', env)).toEqual(['claude', '--resume', 's'])
+    expect(resumeArgv('codex', 's', env)).toEqual(['codex', 'resume', 's'])
+    expect(resumeArgv('gemini', 's', env)).toEqual(['gemini', '--resume', 's'])
+    expect(resumeArgv('agy', 's', env)).toEqual(['agy', '--conversation', 's'])
+  })
+
+  test('uses per-agent env templates with {id}', () => {
+    expect(resumeArgv('codex', 'abc', { CCRESUME_CODEX_RESUME: 'codex resume --profile work {id}' })).toEqual([
+      'bash',
+      '-lc',
+      'codex resume --profile work "$1"',
+      'ccresume',
+      'abc',
+    ])
+  })
+
+  test('env templates support leading environment assignments through bash', () => {
+    expect(resumeArgv('claude', 'abc', { CCRESUME_CLAUDE_RESUME: 'http_proxy=xxx claude --resume {id}' })).toEqual([
+      'bash',
+      '-lc',
+      'http_proxy=xxx claude --resume "$1"',
+      'ccresume',
+      'abc',
+    ])
+  })
+
+  test('resumeArgvFromTemplate requires {id}', () => {
+    expect(() => resumeArgvFromTemplate('codex resume', 'abc', 'X')).toThrow('X must contain {id}')
   })
 })
 

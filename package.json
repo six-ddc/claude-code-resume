@@ -1,7 +1,7 @@
 {
   "name": "claude-code-resume",
-  "version": "0.2.0",
-  "description": "fzf-style picker for Claude Code sessions with highlighted-match preview",
+  "version": "0.3.0",
+  "description": "fzf-style picker for Claude Code, Codex, Gemini, and agy sessions with highlighted-match preview",
   "type": "module",
   "bin": {
     "ccresume": "./src/claude-code-resume.ts"

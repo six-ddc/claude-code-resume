@@ -2,9 +2,9 @@
 
 > Installs as the `ccresume` command — short prefix, no collision with `claude`.
 
-fzf-style tree picker for Claude Code sessions, grouped by cwd with **highlighted-match preview** so you can confirm the right session before selecting it.
+fzf-style tree picker for Claude Code, Codex CLI, Gemini CLI, and Antigravity CLI (`agy`) sessions, grouped by cwd with **highlighted-match preview** so you can confirm the right session before selecting it.
 
-Inspired by Claude Code's built-in `/resume` picker, but adds a live preview pane that scrolls through every message body matching your query — so you don't have to open the wrong session twice.
+Inspired by Claude Code's built-in `/resume` picker, but adds a live preview pane that scrolls through every message body matching your query — so you don't have to open the wrong session twice. Codex, Gemini, and agy sessions use the same tree display, search, preview, and resume flow.
 
 ![ccresume in action](./demo.png)
 
@@ -18,7 +18,7 @@ Claude Code's `/resume` only does substring matching against title / branch / ta
 - **highlights matches inline** in a preview pane (right side or bottom)
 - uses `bat`/`batcat` for session preview rendering when available, which improves Markdown highlighting
 - shows surrounding context per match so you can verify intent
-- scans every Claude Code project on disk by default
+- scans Claude Code, Codex, Gemini, and agy session stores by default
 
 ## Install
 
@@ -40,9 +40,13 @@ Requires `bun >= 1.1` and `fzf >= 0.40`. Optional: install `bat` (or `batcat`) f
 ## Usage
 
 ```bash
-ccresume                              # pick + resume (cd to cwd, exec `claude --resume`)
+ccresume                              # pick + resume with the matching agent CLI
 ccresume wsgi.input                   # pre-fill the query
 ccresume --no-transcript              # skip transcript-body indexing (faster, metadata only)
+ccresume --agent codex                # scan one agent only
+ccresume --agent claude,codex         # scan selected agents
+ccresume --cwd                        # only sessions started in the current directory
+ccresume --cwd=~/Code/foo             # …or in a specific directory (exact match)
 ccresume --action id                  # print sessionId to stdout instead of resuming
 ccresume --action path                # print full .jsonl path
 ccresume --action cwd                 # print the session's cwd
@@ -52,10 +56,34 @@ ccresume --dump                       # debug: print the tree TSV fed to fzf, th
 ccresume --version
 ```
 
-Default action: `resume` — pick a session, then directly exec `claude --resume <id>` in that session's cwd. Pass `--action id` (or `both`) when you want raw output for shell composition:
+Default action: `resume` — pick a session, then directly exec the matching resume command in that session's cwd:
+
+| agent | command |
+|---|---|
+| Claude Code | `claude --resume <id>` |
+| Codex CLI | `codex resume <id>` |
+| Gemini CLI | `gemini --resume <id>` |
+| Antigravity CLI | `agy --conversation <id>` |
+
+Resume commands can be customized with environment variables. The value is a bash command template and must contain `{id}`. Custom templates run through `bash -lc`; `{id}` is passed safely as `"$1"`, so use `{id}` unquoted in the template:
 
 ```bash
-claude --resume "$(ccresume --action id)"             # explicit id output
+export CCRESUME_CLAUDE_RESUME='claude --resume {id}'
+export CCRESUME_CODEX_RESUME='codex resume {id}'
+export CCRESUME_GEMINI_RESUME='gemini --resume {id}'
+export CCRESUME_AGY_RESUME='agy --conversation {id}'
+
+# example: add your own flags
+export CCRESUME_CODEX_RESUME='codex resume --profile work {id}'
+
+# example: add per-command environment variables
+export CCRESUME_CLAUDE_RESUME='http_proxy=http://127.0.0.1:7890 claude --resume {id}'
+```
+
+Pass `--action id` (or `both`) when you want raw output for shell composition:
+
+```bash
+claude --resume "$(ccresume --agent claude --action id)"  # explicit id output
 read cwd id <<< "$(ccresume --action both)"           # then: cd "$cwd" && claude --resume "$id"
 ```
 
@@ -120,14 +148,18 @@ Search syntax is fzf's default: space-separated AND tokens, `'word` exact, `^pre
 
 ## How it works
 
-1. Scans every Claude Code project directory under `~/.claude/projects/`, then collects UUID-named `.jsonl` session files from each project.
-2. Parses each session file (concurrency capped at 32 to keep fd count sane): extracts metadata (`custom-title`, `tag`, `summary`, `last-prompt`, `agent-name`, `gitBranch`) and concatenates user/assistant message text into a searchable body (capped at 200KB/session).
+1. Scans selected local session stores:
+   - Claude Code: `~/.claude/projects/*/*.jsonl`
+   - Codex CLI: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` plus `~/.codex/state_5.sqlite` / `session_index.jsonl` for titles
+   - Gemini CLI: `~/.gemini/tmp/<project>/chats/session-*.json|jsonl`
+   - Antigravity CLI: `~/.gemini/antigravity-cli/conversations/*.pb|*.db` plus `cache/last_conversations.json` for cwd hints
+2. Parses each session file (concurrency capped at 32 to keep fd count sane): extracts metadata, cwd, branch/model when present, and concatenates user/assistant message text into a searchable body (capped at 200KB/session). agy's SQLite step payloads are decoded from protobuf string fields, with `history.jsonl` used as a fallback for user prompts when older local blobs do not expose a readable transcript.
 3. Reads each directory's current git branch once, writes a per-picker tree state file, then runs fzf in `--disabled` mode as a display shell. Directory rows are expanded by default and can be collapsed/expanded with `enter` or double-click. Each expanded directory initially shows only the first 10 visible sessions plus a `[+10] show 10 more` row when more are available. Session rows only show their recorded `gitBranch` when it differs from the directory's current branch.
 4. On every query change, fzf reloads rows via the internal `render-tree` subcommand. That subcommand performs a full-session search by feeding metadata + transcript text into `fzf --filter`, so fzf's own query syntax and ranking are reused while the visible rows stay display-only.
-5. On a directory row, `enter` / double-click toggles collapse/expand. On a `[+10]` row, it increases that directory's visible session limit by 10. On a session row, it emits sessionId / path / cwd / both to stdout (or copies / execs `claude --resume`).
+5. On a directory row, `enter` / double-click toggles collapse/expand. On a `[+10]` row, it increases that directory's visible session limit by 10. On a session row, it emits sessionId / path / cwd / both to stdout (or copies / execs the matching agent resume command).
 6. The preview pane uses `preview-item`: directory rows show matching sessions when a query is active, otherwise recent sessions; session rows read the transcript and print matching message windows. If `bat`/`batcat` is installed, session previews are rendered as Markdown through it. `alt-t` flips a per-invocation state file via `toggle-mode`, switching session preview to a full-transcript view with the same highlighting.
 
-Sidechain sessions (subagent transcripts), team-spawned sessions, and empty shells are filtered out — same behavior as `/resume`.
+Claude sidechain sessions (subagent transcripts), team-spawned sessions, and empty shells are filtered out — same behavior as `/resume`. Gemini sub-sessions marked as `kind: "sub"` are also skipped.
 
 ## File layout
 

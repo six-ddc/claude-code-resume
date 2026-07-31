@@ -1,8 +1,10 @@
 #!/usr/bin/env bun
-// ccresume (claude-code-resume) — fzf-style picker for Claude Code sessions
+// ccresume (claude-code-resume) — fzf-style picker for local agent sessions
 //
 // ccresume options:
 //   --no-transcript        skip transcript-body indexing (faster, metadata only)
+//   --agent <list>         agent(s) to scan (all|claude|codex|gemini|agy)
+//   --cwd[=PATH]           only sessions started in PATH (default: cwd)
 //   --action <kind>        what to do with the selection
 //                          (id|path|cwd|both|resume|copy)
 //   --dump                 print the tree TSV fed to fzf, then exit
@@ -21,10 +23,20 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { argv, exit, platform, stdout } from 'node:process'
 import { parseArgs as nodeParseArgs } from 'node:util'
+import { Database } from 'bun:sqlite'
 
-export const VERSION = '0.2.0'
+export const VERSION = '0.3.0'
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const PROJECTS_ROOT = join(homedir(), '.claude', 'projects')
+const CODEX_SESSIONS_ROOT = join(homedir(), '.codex', 'sessions')
+const CODEX_STATE_DB = join(homedir(), '.codex', 'state_5.sqlite')
+const CODEX_SESSION_INDEX = join(homedir(), '.codex', 'session_index.jsonl')
+const GEMINI_TMP_ROOT = join(homedir(), '.gemini', 'tmp')
+const AGY_ROOT = join(homedir(), '.gemini', 'antigravity-cli')
+const AGY_CONVERSATIONS_ROOT = join(AGY_ROOT, 'conversations')
+const AGY_BRAIN_ROOT = join(AGY_ROOT, 'brain')
+const AGY_LAST_CONVERSATIONS = join(AGY_ROOT, 'cache', 'last_conversations.json')
+const AGY_HISTORY = join(AGY_ROOT, 'history.jsonl')
 const PARSE_CONCURRENCY = 32
 const MAX_SEARCH_BODY = 200_000
 const PREVIEW_MAX_BODY = 500_000
@@ -33,6 +45,16 @@ const DEFAULT_DIR_LIMIT = 10
 const DIR_LIMIT_STEP = 10
 const PREVIEW_RIGHT = 'right,60%,wrap'
 const PREVIEW_DOWN = 'down,67%,wrap'
+
+export type AgentKind = 'claude' | 'codex' | 'gemini' | 'agy'
+const AGENT_KINDS = ['claude', 'codex', 'gemini', 'agy'] as const
+const DEFAULT_AGENTS: AgentKind[] = [...AGENT_KINDS]
+const AGENT_LABEL: Record<AgentKind, string> = {
+  claude: 'claude',
+  codex: 'codex',
+  gemini: 'gemini',
+  agy: 'agy',
+}
 
 const userArgs = argv.slice(2)
 // Compiled binary mode: Bun's --compile substitutes argv[1] with a
@@ -91,6 +113,37 @@ export function stripDisplayTags(text: string, allowEmpty = false): string {
   return allowEmpty ? '' : text
 }
 
+// Tags whose blocks really are UI chrome, not prompt text. Prompts made
+// only of these stay hidden (a bare `/compact` run isn't a session worth
+// listing), matching the resume picker.
+const CHROME_TAGS = new Set([
+  'command-name',
+  'command-message',
+  'command-args',
+  'command-contents',
+  'local-command-stdout',
+  'local-command-stderr',
+  'system-reminder',
+  'tick',
+])
+
+// Fallback for prompts that are ENTIRELY wrapped in unknown envelope
+// tags — e.g. veeclaw forwards chat messages as
+// `<message sender=… role=…>你好</message>`. stripDisplayTags() drops the
+// whole block, which reads as "no prompt" and hides the session. Here we
+// unwrap non-chrome tags and keep their inner text instead.
+export function unwrapPromptEnvelopes(text: string): string {
+  const out: string[] = []
+  const re = /<([a-z][\w-]*)(?:\s[^>]*)?>([\s\S]*?)<\/\1>/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(text))) {
+    if (CHROME_TAGS.has(m[1]!)) continue
+    const inner = stripDisplayTags(m[2]!, true) || unwrapPromptEnvelopes(m[2]!)
+    if (inner) out.push(inner)
+  }
+  return out.join(' ').trim()
+}
+
 function extractMessageText(entry: Entry): string {
   const msg = entry.message
   if (!msg || typeof msg !== 'object') return ''
@@ -113,8 +166,105 @@ function extractMessageText(entry: Entry): string {
   return ''
 }
 
+export type TranscriptRole = 'user' | 'assistant' | 'info'
+
+export type TranscriptMessage = {
+  role: TranscriptRole
+  text: string
+  timestamp?: string
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+}
+
+function stringValue(v: unknown): string {
+  return typeof v === 'string' ? v : ''
+}
+
+function parseTimeMs(v: unknown): number {
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    // Codex/Gemini sqlite fields are sometimes seconds, sometimes ms.
+    return v > 10_000_000_000 ? v : v * 1000
+  }
+  if (typeof v === 'string') {
+    const ts = Date.parse(v)
+    return Number.isNaN(ts) ? 0 : ts
+  }
+  return 0
+}
+
+function newestTimestamp(messages: TranscriptMessage[], fallback: number): number {
+  return messages.reduce((max, m) => Math.max(max, parseTimeMs(m.timestamp)), fallback)
+}
+
+function compactText(text: string, limit = 200): string {
+  let s = (stripDisplayTags(text, true) || unwrapPromptEnvelopes(text) || text)
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (s.length > limit) s = s.slice(0, limit).trim() + '…'
+  return s
+}
+
+function firstUserText(messages: TranscriptMessage[]): string {
+  for (const m of messages) {
+    if (m.role !== 'user') continue
+    const s = compactText(m.text)
+    if (s) return s
+  }
+  return ''
+}
+
+function transcriptBody(messages: TranscriptMessage[]): string {
+  return messages
+    .map(m => m.text)
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .slice(0, MAX_SEARCH_BODY)
+}
+
+function textFromContent(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map(part => {
+      if (typeof part === 'string') return part
+      if (!isRecord(part)) return ''
+      if (typeof part.text === 'string') return part.text
+      if (typeof part.input_text === 'string') return part.input_text
+      if (typeof part.output_text === 'string') return part.output_text
+      if (typeof part.thinking === 'string') return part.thinking
+      if (typeof part.content === 'string') return part.content
+      if (isRecord(part.functionResponse)) {
+        const response = part.functionResponse.response
+        if (isRecord(response)) return stringValue(response.output) || stringValue(response.error)
+      }
+      return ''
+    })
+    .filter(Boolean)
+    .join(' ')
+}
+
+function claudeMessagesFromEntries(entries: Entry[]): TranscriptMessage[] {
+  const out: TranscriptMessage[] = []
+  for (const e of entries) {
+    if (e.type !== 'user' && e.type !== 'assistant') continue
+    const text = extractMessageText(e)
+    if (!text) continue
+    out.push({
+      role: e.type === 'user' ? 'user' : 'assistant',
+      text,
+      timestamp: typeof e.timestamp === 'string' ? e.timestamp : undefined,
+    })
+  }
+  return out
+}
+
 // ── session → row ────────────────────────────────────────────────────────────
 export type SessionRow = {
+  agent: AgentKind
+  agentLabel: string
   sessionId: string
   path: string
   lastActivity: number
@@ -179,7 +329,9 @@ export function buildRow(entries: Entry[], path: string, st: Pick<Stats, 'mtimeM
           // Mirror the resume picker's filter: messages whose entire
           // body is display-tag wrappers (e.g.
           // `<command-name>/foo</command-name>`) aren't real prompts.
-          const stripped = stripDisplayTags(txt, true)
+          // Prompts fully wrapped in non-chrome envelope tags (veeclaw's
+          // `<message …>…</message>`) fall back to their inner text.
+          const stripped = stripDisplayTags(txt, true) || unwrapPromptEnvelopes(txt)
           if (stripped) {
             firstPromptRaw = txt
             // Source extractFirstPrompt: \n → space, cap at 200 with
@@ -226,11 +378,15 @@ export function buildRow(entries: Entry[], path: string, st: Pick<Stats, 'mtimeM
     firstPrompt ||
     (isAutonomous ? 'Autonomous session' : '') ||
     sessionId.slice(0, 8)
-  title = stripDisplayTags(title).replace(/\s+/g, ' ').trim()
+  title = (stripDisplayTags(title, true) || unwrapPromptEnvelopes(title) || title)
+    .replace(/\s+/g, ' ')
+    .trim()
 
   if (body.length > MAX_SEARCH_BODY) body = body.slice(0, MAX_SEARCH_BODY)
 
   return {
+    agent: 'claude',
+    agentLabel: AGENT_LABEL.claude,
     sessionId,
     path,
     // Newest message timestamp; fall back to file mtime for sessions
@@ -258,10 +414,796 @@ export function buildRow(entries: Entry[], path: string, st: Pick<Stats, 'mtimeM
   }
 }
 
+function extractUuid(text: string): string {
+  return text.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)?.[0] || ''
+}
+
+function fileId(path: string): string {
+  return extractUuid(basename(path)) || basename(path).replace(/\.(jsonl|json|db|pb)$/i, '')
+}
+
+export type CodexThreadMeta = {
+  title?: string
+  cwd?: string
+  branch?: string
+  updatedAt?: number
+  createdAt?: number
+  firstUserMessage?: string
+  preview?: string
+  model?: string
+}
+
+function readSqliteRows<T extends Record<string, unknown>>(dbPath: string, sql: string): T[] {
+  try {
+    const db = new Database(dbPath, { readonly: true })
+    try {
+      return db.query(sql).all() as T[]
+    } finally {
+      db.close()
+    }
+  } catch {
+    return []
+  }
+}
+
+async function readCodexThreadIndex(): Promise<Map<string, CodexThreadMeta>> {
+  const out = new Map<string, CodexThreadMeta>()
+
+  for (const r of readSqliteRows<Record<string, unknown>>(
+    CODEX_STATE_DB,
+    `select id, title, cwd, git_branch, updated_at, updated_at_ms, created_at, created_at_ms,
+            first_user_message, preview, model, rollout_path
+       from threads
+      where archived = 0`,
+  )) {
+    const id = stringValue(r.id)
+    if (!id) continue
+    const meta: CodexThreadMeta = {
+      title: stringValue(r.title),
+      cwd: stringValue(r.cwd),
+      branch: stringValue(r.git_branch),
+      updatedAt: parseTimeMs(r.updated_at_ms) || parseTimeMs(r.updated_at),
+      createdAt: parseTimeMs(r.created_at_ms) || parseTimeMs(r.created_at),
+      firstUserMessage: stringValue(r.first_user_message),
+      preview: stringValue(r.preview),
+      model: stringValue(r.model),
+    }
+    out.set(id, meta)
+    const rolloutPath = stringValue(r.rollout_path)
+    if (rolloutPath) out.set(rolloutPath, meta)
+  }
+
+  try {
+    const entries = await readAllEntries(CODEX_SESSION_INDEX)
+    for (const e of entries) {
+      const id = stringValue(e.id)
+      if (!id) continue
+      const prev = out.get(id) || {}
+      out.set(id, {
+        ...prev,
+        title: prev.title || stringValue(e.thread_name),
+        updatedAt: prev.updatedAt || parseTimeMs(e.updated_at),
+      })
+    }
+  } catch {}
+
+  return out
+}
+
+function extractCodexPayloadText(payload: Record<string, unknown>): string {
+  return (
+    stringValue(payload.message) ||
+    stringValue(payload.text) ||
+    textFromContent(payload.content)
+  )
+}
+
+function codexMessagesFromEntries(entries: Entry[]): TranscriptMessage[] {
+  const events: TranscriptMessage[] = []
+  const fallback: TranscriptMessage[] = []
+
+  for (const e of entries) {
+    if (!isRecord(e.payload)) continue
+    const payload = e.payload
+    const ts = typeof e.timestamp === 'string' ? e.timestamp : undefined
+
+    if (e.type === 'event_msg') {
+      const eventType = stringValue(payload.type)
+      if (eventType === 'user_message') {
+        const text = extractCodexPayloadText(payload)
+        if (text) events.push({ role: 'user', text, timestamp: ts })
+      } else if (eventType === 'agent_message') {
+        const text = extractCodexPayloadText(payload)
+        if (text) events.push({ role: 'assistant', text, timestamp: ts })
+      }
+      continue
+    }
+
+    if (e.type === 'response_item' && payload.type === 'message') {
+      const role = payload.role === 'user'
+        ? 'user'
+        : payload.role === 'assistant'
+          ? 'assistant'
+          : null
+      if (!role) continue
+      const text = textFromContent(payload.content)
+      if (text) fallback.push({ role, text, timestamp: ts })
+    }
+  }
+
+  return events.length ? events : fallback
+}
+
+function codexSessionMeta(entries: Entry[]): Record<string, unknown> {
+  for (const e of entries) {
+    if (e.type === 'session_meta' && isRecord(e.payload)) return e.payload
+  }
+  return {}
+}
+
+function codexTurnContext(entries: Entry[]): Record<string, unknown> {
+  for (const e of entries) {
+    if (e.type === 'turn_context' && isRecord(e.payload)) return e.payload
+  }
+  return {}
+}
+
+function gitBranchFromMeta(v: unknown): string {
+  if (!isRecord(v)) return ''
+  return (
+    stringValue(v.branch) ||
+    stringValue(v.current_branch) ||
+    stringValue(v.git_branch)
+  )
+}
+
+export function buildCodexRow(
+  entries: Entry[],
+  path: string,
+  st: Pick<Stats, 'mtimeMs' | 'birthtimeMs' | 'size'>,
+  includeBody: boolean,
+  index: Map<string, CodexThreadMeta>,
+): SessionRow {
+  const meta = codexSessionMeta(entries)
+  const ctx = codexTurnContext(entries)
+  const sessionId = stringValue(meta.id) || fileId(path)
+  const indexed = index.get(sessionId) || index.get(path) || {}
+  const messages = codexMessagesFromEntries(entries)
+  const firstPrompt = compactText(indexed.firstUserMessage || firstUserText(messages))
+  const title = compactText(indexed.title || indexed.preview || firstPrompt || sessionId.slice(0, 8))
+  const cwd = indexed.cwd || stringValue(meta.cwd) || stringValue(ctx.cwd)
+  const branch = indexed.branch || gitBranchFromMeta(meta.git)
+  const lastActivity = Math.max(
+    newestTimestamp(messages, st.mtimeMs),
+    indexed.updatedAt || 0,
+  )
+  return {
+    agent: 'codex',
+    agentLabel: AGENT_LABEL.codex,
+    sessionId,
+    path,
+    lastActivity,
+    created: indexed.createdAt || parseTimeMs(meta.timestamp) || st.birthtimeMs,
+    size: st.size,
+    title,
+    branch,
+    cwd,
+    tag: '',
+    summary: indexed.preview || '',
+    firstPrompt,
+    customTitle: indexed.title || '',
+    agentName: '',
+    agentSetting: indexed.model || stringValue(ctx.model),
+    teamName: '',
+    messageCount: messages.filter(m => m.role === 'user' || m.role === 'assistant').length,
+    isSidechain: false,
+    isAutonomous: false,
+    prNumber: 0,
+    prUrl: '',
+    prRepository: '',
+    body: includeBody ? transcriptBody(messages) : '',
+  }
+}
+
+export type GeminiChat = {
+  meta: Record<string, unknown>
+  messages: TranscriptMessage[]
+}
+
+function extractGeminiContent(content: unknown, displayContent?: unknown): string {
+  const display = textFromContent(displayContent)
+  return display || textFromContent(content) || stringValue(content)
+}
+
+function geminiMessageFromRecord(rec: Record<string, unknown>): TranscriptMessage | null {
+  const type = stringValue(rec.type)
+  const timestamp = stringValue(rec.timestamp) || undefined
+  if (type === 'user') {
+    const text = extractGeminiContent(rec.content, rec.displayContent)
+    return text ? { role: 'user', text, timestamp } : null
+  }
+  if (type === 'gemini' || type === 'assistant' || type === 'model') {
+    const textParts = [
+      extractGeminiContent(rec.content),
+      Array.isArray(rec.thoughts)
+        ? rec.thoughts
+            .map(t => isRecord(t) ? [stringValue(t.subject), stringValue(t.description)].filter(Boolean).join(': ') : '')
+            .filter(Boolean)
+            .join('\n')
+        : '',
+      Array.isArray(rec.toolCalls)
+        ? rec.toolCalls
+            .map(call => {
+              if (!isRecord(call)) return ''
+              const name = stringValue(call.displayName) || stringValue(call.name)
+              const result = stringValue(call.resultDisplay)
+              return [name, result].filter(Boolean).join(': ')
+            })
+            .filter(Boolean)
+            .join('\n')
+        : '',
+    ].filter(Boolean).join('\n')
+    return textParts ? { role: 'assistant', text: textParts, timestamp } : null
+  }
+  if (type === 'info' || type === 'error') {
+    const text = extractGeminiContent(rec.content)
+    return text ? { role: 'info', text, timestamp } : null
+  }
+  return null
+}
+
+async function readGeminiChat(path: string): Promise<GeminiChat> {
+  const text = await readFile(path, 'utf8')
+  if (path.endsWith('.jsonl')) {
+    const entries = await readAllEntries(path)
+    const first = entries[0]
+    const meta = isRecord(first) && typeof first.sessionId === 'string' ? first : {}
+    const messages: TranscriptMessage[] = []
+    for (const e of entries) {
+      if (isRecord(e.$set)) continue
+      if (e === first && typeof e.sessionId === 'string') continue
+      const msg = geminiMessageFromRecord(e)
+      if (msg) messages.push(msg)
+    }
+    return { meta, messages }
+  }
+
+  const root = JSON.parse(text) as unknown
+  if (Array.isArray(root)) {
+    const messages = root.map(v => isRecord(v) ? geminiMessageFromRecord(v) : null).filter((m): m is TranscriptMessage => Boolean(m))
+    return { meta: {}, messages }
+  }
+  if (!isRecord(root)) return { meta: {}, messages: [] }
+  const rawMessages = Array.isArray(root.messages)
+    ? root.messages
+    : Array.isArray(root.history)
+      ? root.history
+      : []
+  const messages = rawMessages.map(v => isRecord(v) ? geminiMessageFromRecord(v) : null).filter((m): m is TranscriptMessage => Boolean(m))
+  return { meta: root, messages }
+}
+
+async function geminiProjectCwd(path: string): Promise<string> {
+  const projectDir = dirname(dirname(path))
+  try {
+    return (await readFile(join(projectDir, '.project_root'), 'utf8')).trim()
+  } catch {
+    return basename(projectDir)
+  }
+}
+
+export function buildGeminiRow(
+  chat: GeminiChat,
+  path: string,
+  cwd: string,
+  st: Pick<Stats, 'mtimeMs' | 'birthtimeMs' | 'size'>,
+  includeBody: boolean,
+): SessionRow {
+  const sessionId = stringValue(chat.meta.sessionId) || fileId(path)
+  const firstPrompt = firstUserText(chat.messages)
+  const title = compactText(firstPrompt || sessionId.slice(0, 8))
+  const lastActivity = Math.max(
+    newestTimestamp(chat.messages, st.mtimeMs),
+    parseTimeMs(chat.meta.lastUpdated),
+  )
+  return {
+    agent: 'gemini',
+    agentLabel: AGENT_LABEL.gemini,
+    sessionId,
+    path,
+    lastActivity,
+    created: parseTimeMs(chat.meta.startTime) || st.birthtimeMs,
+    size: st.size,
+    title,
+    branch: '',
+    cwd,
+    tag: '',
+    summary: '',
+    firstPrompt,
+    customTitle: '',
+    agentName: '',
+    agentSetting: '',
+    teamName: '',
+    messageCount: chat.messages.filter(m => m.role === 'user' || m.role === 'assistant').length,
+    isSidechain: chat.meta.kind === 'sub',
+    isAutonomous: false,
+    prNumber: 0,
+    prUrl: '',
+    prRepository: '',
+    body: includeBody ? transcriptBody(chat.messages) : '',
+  }
+}
+
+function printableStrings(buf: Uint8Array, minLength = 8): string[] {
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(buf)
+  return (text.replace(/\uFFFD/g, '\n').match(/[^\x00-\x08\x0b\x0c\x0e-\x1f\x7f]{2,}/g) || [])
+    .map(s => s.replace(/\s+/g, ' ').trim())
+    .filter(s => s.length >= minLength)
+}
+
+function readProtoVarint(buf: Uint8Array, offset: number): [number, number] | null {
+  let value = 0
+  let shift = 0
+  for (let i = offset; i < buf.length && i < offset + 10; i++) {
+    const b = buf[i]!
+    value += (b & 0x7f) * 2 ** shift
+    if ((b & 0x80) === 0) return [value, i + 1]
+    shift += 7
+  }
+  return null
+}
+
+const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true })
+
+function validProtoText(s: string, minLength: number): string {
+  const text = s.replace(/\s+/g, ' ').trim()
+  if (text.length < minLength) return ''
+  if (!/[\p{L}\p{N}]/u.test(text)) return ''
+  if (/[\x00-\x1f\x7f]/.test(text)) return ''
+  return text
+}
+
+function collectProtoStrings(buf: Uint8Array, out: string[], minLength: number, depth: number): boolean {
+  if (depth > 5 || buf.length < 2) return true
+  let offset = 0
+  let fields = 0
+  while (offset < buf.length && fields++ < 10_000) {
+    const keyRead = readProtoVarint(buf, offset)
+    if (!keyRead) return false
+    const [key, afterKey] = keyRead
+    if (key === 0) return false
+    offset = afterKey
+    const wireType = key & 7
+
+    if (wireType === 0) {
+      const v = readProtoVarint(buf, offset)
+      if (!v) return false
+      offset = v[1]
+    } else if (wireType === 1) {
+      offset += 8
+      if (offset > buf.length) return false
+    } else if (wireType === 5) {
+      offset += 4
+      if (offset > buf.length) return false
+    } else if (wireType === 2) {
+      const lenRead = readProtoVarint(buf, offset)
+      if (!lenRead) return false
+      const [len, afterLen] = lenRead
+      offset = afterLen
+      if (len < 0 || offset + len > buf.length) return false
+      const sub = buf.slice(offset, offset + len)
+      offset += len
+
+      try {
+        const text = validProtoText(STRICT_UTF8.decode(sub), minLength)
+        if (text) out.push(text)
+      } catch {
+        // Non-text length-delimited fields are often nested protobufs or compressed bytes.
+      }
+      collectProtoStrings(sub, out, minLength, depth + 1)
+    } else {
+      return false
+    }
+  }
+  return true
+}
+
+export function protobufStrings(buf: Uint8Array, minLength = 2): string[] {
+  const out: string[] = []
+  collectProtoStrings(buf, out, minLength, 0)
+  return [...new Set(out)]
+}
+
+function usefulAgyText(s: string, allowShort = false): boolean {
+  if (s.length < (allowShort ? 2 : 8)) return false
+  if (s.includes('\uFFFD')) return false
+  if (!/[\p{L}\p{N}]/u.test(s)) return false
+  if (/^CREATE (TABLE|INDEX)|^SQLite format|^indexsqlite_|^table/.test(s)) return false
+  if (/(CREATE TABLE|sqlite_autoindex|battle_mode_infos|trajectory_metadata_blob)/.test(s)) return false
+  if (/^[0-9a-f-]{16,}$/i.test(s)) return false
+  if (/^[A-Za-z0-9_-]{16,}$/.test(s) && !s.includes(' ')) return false
+  if (/^bot-[0-9a-f-]{36}$/i.test(s)) return false
+  if (/^[-0-9]{8,}$/.test(s)) return false
+  if (/^[a-z0-9]{6,12}$/i.test(s) && /\d/.test(s)) return false
+  if (/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(s) && s.length < 80) return false
+  if (/^(sessionID|DirectoryPath|toolAction|toolSummary)$/.test(s)) return false
+  if (/^file:\/\//.test(s)) return false
+  if (/^\/Users\/.+/.test(s) && !s.includes(' ')) return false
+  if (/^[A-Za-z0-9]\/Users\//.test(s)) return false
+  if (/^(buildozer|firebase|fileutil|systemctl|journalctl|launchctl|list_dir|command\(\*\)|execute_url\(\*\)|read_url\(\*\)|mcp\(\*\))$/.test(s)) return false
+  return true
+}
+
+function extractAgyUserRequests(text: string): string[] {
+  const out: string[] = []
+  const re = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(text))) {
+    const s = m[1]?.replace(/\s+/g, ' ').trim()
+    if (s) out.push(s)
+  }
+  return out
+}
+
+async function readAgyLastConversationCwds(): Promise<Map<string, string>> {
+  try {
+    const obj = JSON.parse(await readFile(AGY_LAST_CONVERSATIONS, 'utf8')) as unknown
+    if (!isRecord(obj)) return new Map()
+    return new Map(Object.entries(obj).map(([cwd, id]) => [String(id), cwd]))
+  } catch {
+    return new Map()
+  }
+}
+
+type AgyHistoryPrompt = {
+  text: string
+  timestamp?: string
+  cwd?: string
+}
+
+export function agyHistoryConversationId(entry: Record<string, unknown>, workspaceToId: Map<string, string>): string {
+  return stringValue(entry.conversationId) || workspaceToId.get(stringValue(entry.workspace)) || ''
+}
+
+async function readAgyHistoryPrompts(): Promise<Map<string, AgyHistoryPrompt[]>> {
+  const out = new Map<string, AgyHistoryPrompt[]>()
+  try {
+    const idToCwd = await readAgyLastConversationCwds()
+    const workspaceToId = new Map(Array.from(idToCwd.entries()).map(([id, cwd]) => [cwd, id]))
+    const text = await readFile(AGY_HISTORY, 'utf8')
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue
+      let obj: unknown
+      try {
+        obj = JSON.parse(line)
+      } catch {
+        continue
+      }
+      if (!isRecord(obj)) continue
+      const id = agyHistoryConversationId(obj, workspaceToId)
+      const display = stringValue(obj.display)
+      if (!id || !display) continue
+      const timestampMs = typeof obj.timestamp === 'number' ? obj.timestamp : 0
+      const item: AgyHistoryPrompt = {
+        text: display,
+        timestamp: timestampMs ? new Date(timestampMs).toISOString() : undefined,
+        cwd: stringValue(obj.workspace),
+      }
+      const items = out.get(id) || []
+      items.push(item)
+      out.set(id, items)
+    }
+  } catch {
+    return out
+  }
+  return out
+}
+
+function stringsFromAgyBlob(v: unknown): string[] {
+  if (!(v instanceof Uint8Array)) return []
+  const proto = protobufStrings(v, 2)
+  return proto.length > 0 ? proto : printableStrings(v, 2)
+}
+
+function agyRowStrings(row: Record<string, unknown>, keys: string[]): string[] {
+  const out: string[] = []
+  for (const key of keys) out.push(...stringsFromAgyBlob(row[key]))
+  return [...new Set(out.map(s => s.replace(/\s+/g, ' ').trim()).filter(Boolean))]
+}
+
+function historyMessages(items: AgyHistoryPrompt[]): TranscriptMessage[] {
+  return items
+    .filter(item => usefulAgyText(item.text, true))
+    .map(item => ({ role: 'user' as const, text: item.text, timestamp: item.timestamp }))
+}
+
+function mergeMessages(...groups: TranscriptMessage[][]): TranscriptMessage[] {
+  const out: TranscriptMessage[] = []
+  const seen = new Set<string>()
+  for (const group of groups) {
+    for (const m of group) {
+      const key = `${m.role}\0${m.text}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(m)
+    }
+  }
+  return out
+}
+
+type AgySessionData = {
+  messages: TranscriptMessage[]
+  title: string
+  cwd: string
+}
+
+async function agyDataFromDb(path: string): Promise<AgySessionData> {
+  const rows = readSqliteRows<Record<string, unknown>>(
+    path,
+    'select idx, step_type, metadata, task_details, render_info, step_payload from steps order by idx',
+  )
+  if (rows.length === 0) return { messages: [], title: '', cwd: '' }
+  const messages: TranscriptMessage[] = []
+  let title = ''
+  const allStrings: string[] = []
+  for (const row of rows) {
+    const stepType = typeof row.step_type === 'number' ? row.step_type : 0
+    if (stepType === 98) continue
+    const payloadStrings = agyRowStrings(row, ['step_payload'])
+    const rowStrings = payloadStrings.length > 0
+      ? payloadStrings
+      : agyRowStrings(row, ['metadata', 'task_details', 'render_info', 'step_payload'])
+    allStrings.push(...rowStrings)
+
+    if (stepType === 23 && !title) {
+      title = rowStrings.find(s => usefulAgyText(s, false) && !s.startsWith('{')) || ''
+      continue
+    }
+
+    const role: TranscriptRole = stepType === 14
+      ? 'user'
+      : stepType === 15
+        ? 'assistant'
+        : 'info'
+    const allowShort = role === 'user'
+    const visibleStrings = rowStrings
+      .filter(s => usefulAgyText(s, allowShort))
+      .filter(s => role !== 'assistant' || !(s.startsWith('{') && s.includes('"toolAction"')))
+    for (const text of visibleStrings) {
+      messages.push({ role, text })
+    }
+  }
+  return {
+    messages,
+    title,
+    cwd: agyCwdFromTexts(allStrings.map(text => ({ role: 'info' as const, text }))),
+  }
+}
+
+function agyToolCallText(entry: Record<string, unknown>): string {
+  const calls = entry.tool_calls
+  if (!Array.isArray(calls)) return ''
+  return calls
+    .map(call => {
+      if (!isRecord(call)) return ''
+      const name = stringValue(call.name)
+      const args = isRecord(call.args) ? call.args : {}
+      const summary = stringValue(args.toolSummary) || stringValue(args.toolAction)
+      return [name, summary].filter(Boolean).join(': ')
+    })
+    .filter(Boolean)
+    .join('\n')
+}
+
+function cleanAgyStringValue(value: unknown): string {
+  let s = stringValue(value)
+  if (!s) return ''
+  if (s.startsWith('"') && s.endsWith('"')) {
+    try {
+      s = JSON.parse(s) as string
+    } catch {
+      s = s.slice(1, -1)
+    }
+  }
+  return s
+}
+
+export function agyTranscriptEntryCwd(entry: Record<string, unknown>): string {
+  const calls = entry.tool_calls
+  if (Array.isArray(calls)) {
+    for (const call of calls) {
+      if (!isRecord(call)) continue
+      const args = isRecord(call.args) ? call.args : {}
+      const cwd = cleanAgyStringValue(args.Cwd)
+      if (cwd.startsWith('/Users/')) return cwd
+    }
+  }
+  return ''
+}
+
+export function agyTranscriptEntryMessages(entry: Record<string, unknown>): TranscriptMessage[] {
+  const source = stringValue(entry.source)
+  const type = stringValue(entry.type)
+  if (source === 'SYSTEM' || type === 'CONVERSATION_HISTORY') return []
+
+  const timestamp = stringValue(entry.created_at) || undefined
+  const content = stringValue(entry.content)
+
+  if (source === 'USER_EXPLICIT' || type === 'USER_INPUT') {
+    const requests = extractAgyUserRequests(content)
+    const texts = requests.length > 0 ? requests : [content]
+    return texts
+      .map(text => text.replace(/\s+/g, ' ').trim())
+      .filter(text => usefulAgyText(text, true))
+      .map(text => ({ role: 'user' as const, text, timestamp }))
+  }
+
+  if (source === 'MODEL') {
+    if (content) {
+      const role: TranscriptRole = type === 'PLANNER_RESPONSE' ? 'assistant' : 'info'
+      return [{ role, text: content.replace(/\s+/g, ' ').trim(), timestamp }]
+    }
+    const toolText = agyToolCallText(entry)
+    if (toolText) return [{ role: 'info', text: toolText, timestamp }]
+  }
+
+  if (content && type) {
+    return [{ role: 'info', text: content.replace(/\s+/g, ' ').trim(), timestamp }]
+  }
+  return []
+}
+
+async function readAgyBrainData(sessionId: string): Promise<AgySessionData> {
+  const path = join(AGY_BRAIN_ROOT, sessionId, '.system_generated', 'logs', 'transcript.jsonl')
+  let text = ''
+  try {
+    text = await readFile(path, 'utf8')
+  } catch {
+    return { messages: [], title: '', cwd: '' }
+  }
+
+  const messages: TranscriptMessage[] = []
+  let cwd = ''
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue
+    let obj: unknown
+    try {
+      obj = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (!isRecord(obj)) continue
+    if (!cwd) cwd = agyTranscriptEntryCwd(obj)
+    messages.push(...agyTranscriptEntryMessages(obj))
+  }
+
+  return {
+    messages,
+    title: firstUserText(messages),
+    cwd: cwd || agyCwdFromTexts(messages),
+  }
+}
+
+async function readAgySessionData(path: string, history: AgyHistoryPrompt[] = []): Promise<AgySessionData> {
+  const sessionId = fileId(path)
+  const fromHistory = historyMessages(history)
+  const fromBrain = await readAgyBrainData(sessionId)
+  const fromFile = path.endsWith('.db')
+    ? await agyDataFromDb(path)
+    : {
+        messages: [] as TranscriptMessage[],
+        title: '',
+        cwd: '',
+      }
+
+  if (!path.endsWith('.db')) {
+    const buf = await readFile(path)
+    fromFile.messages = protobufStrings(buf, 2)
+      .filter(s => usefulAgyText(s, false))
+      .slice(0, 120)
+      .map(text => ({ role: 'info' as const, text }))
+    fromFile.cwd = agyCwdFromTexts(fromFile.messages)
+  }
+
+  const texts = fromFile.messages.map(m => m.text)
+  const joined = texts.join('\n')
+  const requests = extractAgyUserRequests(joined)
+  const requestMessages = requests.map(text => ({ role: 'user' as const, text }))
+  const historyCwd = history.find(item => item.cwd)?.cwd || ''
+  const title = fromBrain.title || fromFile.title || fromHistory[0]?.text || `agy conversation ${sessionId.slice(0, 8)}`
+  const cwd = historyCwd || fromBrain.cwd || fromFile.cwd || ''
+
+  if (requests.length > 0) {
+    return { messages: mergeMessages(fromBrain.messages, fromHistory, requestMessages, fromFile.messages), title, cwd }
+  }
+  return { messages: mergeMessages(fromBrain.messages, fromHistory, fromFile.messages), title, cwd }
+}
+
+function agyCwdFromTexts(messages: TranscriptMessage[], fallback = ''): string {
+  const text = messages.map(m => m.text).join('\n')
+  const uri = text.match(/file:\/\/(\/Users\/[^\s"<]+)/)?.[1]
+  if (uri) return decodeURIComponent(uri)
+  const plain = text.match(/(\/Users\/[^\s"<]+(?:\/[^\s"<]+)*)/)?.[1]
+  return plain || fallback
+}
+
+function buildAgyRow(
+  messages: TranscriptMessage[],
+  path: string,
+  cachedCwd: string,
+  st: Pick<Stats, 'mtimeMs' | 'birthtimeMs' | 'size'>,
+  includeBody: boolean,
+  titleHint = '',
+): SessionRow {
+  const sessionId = fileId(path)
+  const cwd = cachedCwd || agyCwdFromTexts(messages)
+  const firstPrompt = firstUserText(messages)
+  const title = compactText(titleHint || firstPrompt || `agy conversation ${sessionId.slice(0, 8)}`)
+  return {
+    agent: 'agy',
+    agentLabel: AGENT_LABEL.agy,
+    sessionId,
+    path,
+    lastActivity: st.mtimeMs,
+    created: st.birthtimeMs,
+    size: st.size,
+    title,
+    branch: '',
+    cwd,
+    tag: '',
+    summary: '',
+    firstPrompt,
+    customTitle: '',
+    agentName: '',
+    agentSetting: '',
+    teamName: '',
+    messageCount: messages.length,
+    isSidechain: false,
+    isAutonomous: false,
+    prNumber: 0,
+    prUrl: '',
+    prRepository: '',
+    body: includeBody ? transcriptBody(messages) : '',
+  }
+}
+
 async function parseSession(path: string, includeBody: boolean): Promise<SessionRow | null> {
   try {
     const [st, entries] = await Promise.all([stat(path), readAllEntries(path)])
     return buildRow(entries, path, st, includeBody)
+  } catch {
+    return null
+  }
+}
+
+async function parseCodexSession(path: string, includeBody: boolean, index: Map<string, CodexThreadMeta>): Promise<SessionRow | null> {
+  try {
+    const [st, entries] = await Promise.all([stat(path), readAllEntries(path)])
+    return buildCodexRow(entries, path, st, includeBody, index)
+  } catch {
+    return null
+  }
+}
+
+async function parseGeminiSession(path: string, includeBody: boolean): Promise<SessionRow | null> {
+  try {
+    const [st, chat, cwd] = await Promise.all([stat(path), readGeminiChat(path), geminiProjectCwd(path)])
+    return buildGeminiRow(chat, path, cwd, st, includeBody)
+  } catch {
+    return null
+  }
+}
+
+async function parseAgySession(
+  path: string,
+  includeBody: boolean,
+  cwdById: Map<string, string>,
+  historyById: Map<string, AgyHistoryPrompt[]>,
+): Promise<SessionRow | null> {
+  try {
+    const sessionId = fileId(path)
+    const [st, data] = await Promise.all([stat(path), readAgySessionData(path, historyById.get(sessionId) || [])])
+    return buildAgyRow(data.messages, path, cwdById.get(sessionId) || data.cwd, st, includeBody, data.title)
   } catch {
     return null
   }
@@ -283,8 +1225,12 @@ async function listProjectDirs(rootCwd: string | null): Promise<string[]> {
       return []
     }
   }
-  const entries = await readdir(PROJECTS_ROOT, { withFileTypes: true })
-  return entries.filter(d => d.isDirectory()).map(d => join(PROJECTS_ROOT, d.name))
+  try {
+    const entries = await readdir(PROJECTS_ROOT, { withFileTypes: true })
+    return entries.filter(d => d.isDirectory()).map(d => join(PROJECTS_ROOT, d.name))
+  } catch {
+    return []
+  }
 }
 
 async function collectSessionFiles(projectDirs: string[]): Promise<string[]> {
@@ -306,6 +1252,96 @@ async function collectSessionFiles(projectDirs: string[]): Promise<string[]> {
     }),
   )
   return out
+}
+
+async function walkFiles(root: string, accept: (path: string) => boolean, maxDepth = 8): Promise<string[]> {
+  const out: string[] = []
+  async function walk(dir: string, depth: number) {
+    if (depth > maxDepth) return
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    await Promise.all(entries.map(async e => {
+      const path = join(dir, e.name)
+      if (e.isDirectory()) {
+        await walk(path, depth + 1)
+      } else if (e.isFile() && accept(path)) {
+        out.push(path)
+      }
+    }))
+  }
+  await walk(root, 0)
+  return out
+}
+
+async function collectCodexSessionFiles(): Promise<string[]> {
+  return walkFiles(CODEX_SESSIONS_ROOT, p => p.endsWith('.jsonl') && basename(p).startsWith('rollout-'), 5)
+}
+
+async function collectGeminiSessionFiles(): Promise<string[]> {
+  return walkFiles(GEMINI_TMP_ROOT, p => /\/chats\/session-.*\.jsonl?$/i.test(p), 4)
+}
+
+async function collectAgySessionFiles(): Promise<string[]> {
+  return walkFiles(AGY_CONVERSATIONS_ROOT, p => /\.(pb|db)$/i.test(p), 1)
+}
+
+async function collectRows(agents: AgentKind[], includeBody: boolean, rootCwd: string | null = null): Promise<SessionRow[]> {
+  const chunks: SessionRow[][] = []
+
+  if (agents.includes('claude')) {
+    const projectDirs = await listProjectDirs(rootCwd)
+    const files = await collectSessionFiles(projectDirs)
+    const parsed = await pMap(files, PARSE_CONCURRENCY, f =>
+      parseSession(f, includeBody).catch(() => null),
+    )
+    chunks.push(parsed.filter((r): r is SessionRow => {
+      if (!r) return false
+      if (r.isSidechain) return false
+      if (r.teamName) return false
+      if (!r.firstPrompt && !r.customTitle) return false
+      return true
+    }))
+  }
+
+  if (agents.includes('codex')) {
+    const [files, index] = await Promise.all([collectCodexSessionFiles(), readCodexThreadIndex()])
+    const parsed = await pMap(files, PARSE_CONCURRENCY, f =>
+      parseCodexSession(f, includeBody, index).catch(() => null),
+    )
+    chunks.push(parsed.filter((r): r is SessionRow => Boolean(r && r.sessionId && (r.firstPrompt || r.title))))
+  }
+
+  if (agents.includes('gemini')) {
+    const files = await collectGeminiSessionFiles()
+    const parsed = await pMap(files, PARSE_CONCURRENCY, f =>
+      parseGeminiSession(f, includeBody).catch(() => null),
+    )
+    chunks.push(parsed.filter((r): r is SessionRow => Boolean(r && r.sessionId && !r.isSidechain && (r.firstPrompt || r.title))))
+  }
+
+  if (agents.includes('agy')) {
+    const [files, cwdById, historyById] = await Promise.all([
+      collectAgySessionFiles(),
+      readAgyLastConversationCwds(),
+      readAgyHistoryPrompts(),
+    ])
+    const parsed = await pMap(files, Math.min(8, PARSE_CONCURRENCY), f =>
+      parseAgySession(f, includeBody, cwdById, historyById).catch(() => null),
+    )
+    chunks.push(parsed.filter((r): r is SessionRow => Boolean(r && r.sessionId)))
+  }
+
+  let rows = chunks.flat()
+  // Claude rows are already narrowed via listProjectDirs (one encoded
+  // project dir); codex/gemini/agy only record cwd per session, so
+  // filter them here. Exact match — same scope as `claude --resume`.
+  if (rootCwd) rows = rows.filter(r => r.agent === 'claude' || r.cwd === rootCwd)
+  return rows
+    .sort((a, b) => b.lastActivity - a.lastActivity || b.created - a.created || a.agent.localeCompare(b.agent))
 }
 
 // Bounded-concurrency map. Without this, users with hundreds of session
@@ -422,6 +1458,8 @@ function hasFzfOption(fzfArgs: string[], opt: string): boolean {
 function sessionSearchText(r: SessionRow): string {
   const prInfo = r.prNumber ? `pr #${r.prNumber} ${r.prRepository} ${r.prUrl}` : ''
   return [
+    r.agent,
+    r.agentLabel,
     r.title,
     r.customTitle,
     r.agentName,
@@ -540,8 +1578,9 @@ function treeTsvLine(
   sessionId = '',
   path = '',
   cwd = '',
+  agent: AgentKind | '' = '',
 ): string {
-  return [display, type, key, sessionId, path, cwd].map(tsvField).join('\t')
+  return [display, type, key, sessionId, path, cwd, agent].map(tsvField).join('\t')
 }
 
 function directoryDisplay(
@@ -560,8 +1599,13 @@ function directoryDisplay(
     : queryActive
       ? `${shownCount}/${visibleCount} matches`
       : `${shownCount}/${total} shown`
+  // The path stays uncolored (bold only), like the session title: fzf
+  // can't override a foreground color the row already carries, so a
+  // hardcoded one lands on the cursor row's highlight background and
+  // loses contrast (badly on light themes). The arrow keeps the magenta
+  // so the row is still color-coded at a glance.
   return [
-    MAGENTA + (collapsed ? '▸ ' : '▾ ') + clip(shortenCwd(group.cwd), 96) + RESET,
+    MAGENTA + (collapsed ? '▸' : '▾') + RESET + ' ' + BOLD + clip(shortenCwd(group.cwd), 96) + RESET,
     currentBranch ? CYAN + clip(currentBranch, 32) + RESET : '',
     DIM + count + RESET,
     DIM + 'last' + RESET + ' ' + formatAge(group.lastActivity),
@@ -573,6 +1617,7 @@ function sessionDisplay(r: SessionRow, isLast: boolean, currentBranch: string, a
   const branchLabel = r.branch && currentBranch && r.branch !== currentBranch ? r.branch : ''
   return [
     DIM + (isLast ? '└─' : '├─') + RESET + ' ' + formatAge(r.lastActivity).padStart(ageWidth),
+    DIM + '[' + r.agentLabel + ']' + RESET,
     clip(r.title || '(untitled)', 76),
     branchLabel ? CYAN + clip(branchLabel, 32) + RESET : '',
     r.tag ? YELLOW + '#' + r.tag + RESET : '',
@@ -587,6 +1632,10 @@ async function readTreeState(stateFile: string): Promise<TreeState> {
   const state = JSON.parse(await Bun.file(stateFile).text()) as TreeState
   if (state.version !== TREE_STATE_VERSION || !Array.isArray(state.rows) || typeof state.searchFile !== 'string') {
     throw new Error('invalid tree state')
+  }
+  for (const r of state.rows) {
+    r.agent ||= 'claude'
+    r.agentLabel ||= AGENT_LABEL[r.agent] || r.agent
   }
   state.collapsedDirs ||= {}
   state.currentBranches ||= {}
@@ -639,13 +1688,13 @@ async function renderTreeTsv(state: TreeState, query: string): Promise<string> {
   const ageWidth = ageColumnWidth(renderGroups.flatMap(g => g.shownRows), false)
   const lines: string[] = []
   for (const { group, visibleRows, shownRows, collapsed, currentBranch } of renderGroups) {
-    lines.push(treeTsvLine(directoryDisplay(group, shownRows.length, visibleRows.length, queryActive, currentBranch, collapsed), 'dir', group.cwd, '', '', group.cwd))
+    lines.push(treeTsvLine(directoryDisplay(group, shownRows.length, visibleRows.length, queryActive, currentBranch, collapsed), 'dir', group.cwd, '', '', group.cwd, ''))
 
     if (collapsed) continue
 
     shownRows.forEach((r, idx) => {
       const hasMore = shownRows.length < visibleRows.length
-      lines.push(treeTsvLine(sessionDisplay(r, !hasMore && idx === shownRows.length - 1, currentBranch, ageWidth), 'session', r.sessionId, r.sessionId, r.path, r.cwd))
+      lines.push(treeTsvLine(sessionDisplay(r, !hasMore && idx === shownRows.length - 1, currentBranch, ageWidth), 'session', r.sessionId, r.sessionId, r.path, r.cwd, r.agent))
     })
     if (shownRows.length < visibleRows.length) {
       const moreCount = Math.min(DIR_LIMIT_STEP, visibleRows.length - shownRows.length)
@@ -656,7 +1705,7 @@ async function renderTreeTsv(state: TreeState, query: string): Promise<string> {
         `show ${moreCount} more`,
         DIM + `(${remaining} remaining)` + RESET,
       ].join('  ')
-      lines.push(treeTsvLine(display, 'more', group.cwd, '', '', group.cwd))
+      lines.push(treeTsvLine(display, 'more', group.cwd, '', '', group.cwd, ''))
     }
   }
   return lines.join('\n')
@@ -744,6 +1793,7 @@ async function runDirectoryPreview(stateFile: string, cwd: string, query: string
   for (const r of previewRows) {
     const parts = [
       ageLabel(r.lastActivity).padStart(ageWidth),
+      DIM + '[' + r.agentLabel + ']' + RESET,
       CYAN + clip(r.branch || '-', 28) + RESET,
       BOLD + clip(r.title || '(untitled)', 90) + RESET,
       r.tag ? YELLOW + '#' + r.tag + RESET : '',
@@ -756,7 +1806,7 @@ async function runDirectoryPreview(stateFile: string, cwd: string, query: string
   }
 }
 
-async function runPreviewItem(stateFile: string, type: string, key: string, sessionId: string, path: string) {
+async function runPreviewItem(stateFile: string, type: string, key: string, sessionId: string, path: string, agent: string) {
   const query = process.env.FZF_QUERY || ''
   if (type === 'dir') {
     await runDirectoryPreview(stateFile, key, query)
@@ -767,7 +1817,7 @@ async function runPreviewItem(stateFile: string, type: string, key: string, sess
     return
   }
   if (type === 'session') {
-    await runPreview(sessionId, path, query)
+    await runPreview(sessionId, path, query, parseAgentKind(agent) || 'claude')
     return
   }
   console.log(DIM + '(no item selected)' + RESET)
@@ -866,10 +1916,43 @@ async function writeMarkdownPreview(text: string) {
   stdout.write(text.endsWith('\n') ? text : text + '\n')
 }
 
+const RESUME_ENV: Record<AgentKind, string> = {
+  claude: 'CCRESUME_CLAUDE_RESUME',
+  codex: 'CCRESUME_CODEX_RESUME',
+  gemini: 'CCRESUME_GEMINI_RESUME',
+  agy: 'CCRESUME_AGY_RESUME',
+}
+
+export function resumeArgvFromTemplate(template: string, sessionId: string, envName = 'resume template'): string[] {
+  if (!template.includes('{id}')) throw new Error(`${envName} must contain {id}`)
+  const script = template.split('{id}').join('"$1"').trim()
+  if (!script) throw new Error(`${envName} must define a command`)
+  return ['bash', '-lc', script, 'ccresume', sessionId]
+}
+
+export function resumeArgv(agent: AgentKind, sessionId: string, env: Record<string, string | undefined> = process.env): string[] {
+  const envName = RESUME_ENV[agent]
+  const template = env[envName]?.trim()
+  if (template) return resumeArgvFromTemplate(template, sessionId, envName)
+
+  switch (agent) {
+    case 'claude':
+      return ['claude', '--resume', sessionId]
+    case 'codex':
+      return ['codex', 'resume', sessionId]
+    case 'gemini':
+      return ['gemini', '--resume', sessionId]
+    case 'agy':
+      return ['agy', '--conversation', sessionId]
+  }
+}
+
 // ── arg parsing ──────────────────────────────────────────────────────────────
 type Args = {
   includeBody: boolean
   action: 'id' | 'path' | 'cwd' | 'both' | 'resume' | 'copy'
+  agents: AgentKind[]
+  rootCwd: string | null
   query: string
   dump: boolean
   fzfPassthrough: string[]
@@ -880,7 +1963,24 @@ const VALID_ACTIONS = ['id', 'path', 'cwd', 'both', 'resume', 'copy'] as const
 // Our flags. Anything else with a leading '-' is forwarded to fzf
 // verbatim. Bare positionals become the query.
 const OWN_BOOL_FLAGS = new Set(['--no-transcript', '--dump'])
-const OWN_VALUE_FLAGS = new Set(['--action'])
+const OWN_VALUE_FLAGS = new Set(['--action', '--agent'])
+
+function parseAgentKind(v: string): AgentKind | null {
+  return (AGENT_KINDS as readonly string[]).includes(v) ? v as AgentKind : null
+}
+
+function parseAgentList(v: string | undefined): AgentKind[] {
+  if (!v || v === 'all') return DEFAULT_AGENTS
+  const agents: AgentKind[] = []
+  for (const raw of v.split(',')) {
+    const name = raw.trim()
+    const agent = parseAgentKind(name)
+    if (!agent) die(`--agent must be one of: all, ${AGENT_KINDS.join(', ')} (got: '${name}')`)
+    if (!agents.includes(agent)) agents.push(agent)
+  }
+  if (agents.length === 0) die('--agent requires at least one agent')
+  return agents
+}
 
 function die(msg: string): never {
   console.error(`ccresume: ${msg}`)
@@ -892,6 +1992,7 @@ function parseArgs(rest: string[]): Args {
   const own: string[] = []
   const fzfPassthrough: string[] = []
   const positionals: string[] = []
+  let rootCwd: string | null = null
   let i = 0
   let sawDashDash = false
   while (i < rest.length) {
@@ -903,6 +2004,17 @@ function parseArgs(rest: string[]): Args {
     }
     if (tok === '--') {
       sawDashDash = true
+      i++
+      continue
+    }
+    // Optional-value flag; handled outside nodeParseArgs. Bare --cwd is
+    // the invocation directory; a different dir must use --cwd=PATH
+    // (a space-separated value would be ambiguous with the query).
+    if (tok === '--cwd' || tok.startsWith('--cwd=')) {
+      let p = tok === '--cwd' ? process.cwd() : tok.slice('--cwd='.length)
+      // Shells don't tilde-expand after `=` (bash at least), do it here.
+      if (p === '~' || p.startsWith('~/')) p = join(homedir(), p.slice(1))
+      rootCwd = resolve(p)
       i++
       continue
     }
@@ -952,6 +2064,7 @@ function parseArgs(rest: string[]): Args {
       options: {
         'no-transcript': { type: 'boolean' },
         action: { type: 'string' },
+        agent: { type: 'string' },
         dump: { type: 'boolean' },
       },
       allowPositionals: false,
@@ -978,6 +2091,8 @@ function parseArgs(rest: string[]): Args {
   return {
     includeBody: ownValues['no-transcript'] !== true,
     action,
+    agents: parseAgentList(typeof ownValues.agent === 'string' ? ownValues.agent : undefined),
+    rootCwd,
     query: positionals.join(' '),
     dump: ownValues.dump === true,
     fzfPassthrough,
@@ -986,16 +2101,20 @@ function parseArgs(rest: string[]): Args {
 
 function printHelp() {
   const noClip = clipboardShellPipeline() ? '' : `\n  (no clipboard backend found; install pbcopy/wl-copy/xclip/xsel for ctrl-y)`
-  console.log(`ccresume ${VERSION} — fzf tree picker for Claude Code sessions
+  console.log(`ccresume ${VERSION} — fzf tree picker for Claude Code, Codex, Gemini, and agy sessions
 
 Usage:
   ccresume [options] [query] [-- ...fzf args]
 
 ccresume options:
   --no-transcript        skip transcript-body indexing (faster, metadata only)
+  --agent <list>         agent(s) to scan: all, claude, codex, gemini, agy
+                         comma-separated list accepted (default: all)
+  --cwd[=PATH]           only sessions started in PATH (default: current
+                         directory); exact match, no subdirectories
   --action <kind>        what to do with the selection (default: 'resume')
                          kinds: resume | id | path | cwd | both | copy
-                                resume → cd to cwd, exec claude --resume
+                                resume → cd to cwd, exec matching agent resume command
                                 both   → "<cwd><TAB><id>"
   --dump                 print the tree TSV fed to fzf, then exit
   --version              print version
@@ -1009,6 +2128,9 @@ Pass-through to fzf:
   you pass --preview-window explicitly.
 
   Examples:
+    ccresume --agent=codex
+    ccresume --agent=claude,codex "query"
+    ccresume --cwd                        # only this directory's sessions
     ccresume --preview-window=down:70%:wrap
     ccresume --height=80% --layout=default
     ccresume --bind=ctrl-r:reload(echo)
@@ -1020,6 +2142,16 @@ Pass-through to fzf:
 fzf env vars are respected unchanged:
   FZF_DEFAULT_OPTS       applied as usual
   FZF_DEFAULT_COMMAND    unused (we provide our own stdin)
+
+Resume command env vars:
+  CCRESUME_CLAUDE_RESUME  default: claude --resume {id}
+  CCRESUME_CODEX_RESUME   default: codex resume {id}
+  CCRESUME_GEMINI_RESUME  default: gemini --resume {id}
+  CCRESUME_AGY_RESUME     default: agy --conversation {id}
+
+  Values are bash command templates. They must contain {id}, which is
+  passed safely as "$1" when executed via bash -lc.
+  Example: CCRESUME_CLAUDE_RESUME='http_proxy=http://127.0.0.1:7890 claude --resume {id}'
 
 Default bindings (override with --bind=key:action):
   enter    dir toggle/more +10/select double-click dir toggle/more +10/select
@@ -1047,7 +2179,7 @@ Shell composition (use --action to get raw output instead of resuming):
 Note: don't pass \`-q\` to ccresume; bare positionals are the query.
 
 Internal subcommands (used by fzf bindings, do not invoke directly):
-  ccresume preview-item <stateFile> <type> <key> <sessionId> <path>
+  ccresume preview-item <stateFile> <type> <key> <sessionId> <path> <agent>
   ccresume preview-layout
   ccresume render-tree <stateFile>
   ccresume tree-enter <stateFile> <type> <key>
@@ -1057,35 +2189,12 @@ Internal subcommands (used by fzf bindings, do not invoke directly):
 
 // ── launcher ─────────────────────────────────────────────────────────────────
 async function runLauncher(args: Args) {
-  const projectDirs = await listProjectDirs(null)
-  if (projectDirs.length === 0) {
-    console.error('no sessions found')
+  const rows = await collectRows(args.agents, args.includeBody, args.rootCwd)
+  if (rows.length === 0) {
+    const scope = args.rootCwd ? ` in ${shortenCwd(args.rootCwd)}` : ''
+    console.error(`no sessions found for agent(s): ${args.agents.join(',')}${scope}`)
     exit(1)
   }
-  const files = await collectSessionFiles(projectDirs)
-  if (files.length === 0) {
-    console.error('no .jsonl sessions in project dir(s)')
-    exit(1)
-  }
-
-  // Filter rules mirror Claude Code's enrichLog
-  // (src/utils/sessionStorage.ts:5055-5067): drop sidechains (subagent
-  // transcripts), team-spawned sessions, and empty shells.
-  const parsed = await pMap(files, PARSE_CONCURRENCY, f =>
-    parseSession(f, args.includeBody).catch(() => null),
-  )
-  const rows = parsed
-    .filter((r): r is SessionRow => {
-      if (!r) return false
-      if (r.isSidechain) return false
-      if (r.teamName) return false
-      if (!r.firstPrompt && !r.customTitle) return false
-      return true
-    })
-    // Last activity (newest message timestamp) DESC, tiebreak file
-    // birthtime DESC — without the tiebreak two sessions whose last
-    // message lands in the same minute flip order between runs.
-    .sort((a, b) => b.lastActivity - a.lastActivity || b.created - a.created)
 
   // Per-invocation state file in tmpdir keeps concurrent pickers from
   // fighting over the same mode/tree state. /tmp is auto-cleaned by
@@ -1123,7 +2232,7 @@ async function runLauncher(args: Args) {
   const renderCmd = renderTreeCommand(treeStateFile)
   const enterCmd = `${SELF_INVOCATION} tree-enter ${shellQuote(treeStateFile)} {2} {3}`
   const copyCmd = `${SELF_INVOCATION} tree-copy {2} {4}`
-  const previewCmd = `${SELF_INVOCATION} preview-item ${shellQuote(treeStateFile)} {2} {3} {4} {5}`
+  const previewCmd = `${SELF_INVOCATION} preview-item ${shellQuote(treeStateFile)} {2} {3} {4} {5} {7}`
   const previewLayoutCmd = `${SELF_INVOCATION} preview-layout`
   const toggleCmd = `${SELF_INVOCATION} toggle-mode`
   const userPreviewWindow = hasFzfOption(args.fzfPassthrough, '--preview-window')
@@ -1135,7 +2244,7 @@ async function runLauncher(args: Args) {
     '--ansi',
     '--delimiter=\t',
     '--with-nth=1',
-    '--accept-nth=4,5,6',
+    '--accept-nth=4,5,6,7',
     '--track',
     '--no-hscroll',
     '--ellipsis=',
@@ -1156,7 +2265,7 @@ async function runLauncher(args: Args) {
     // move the query cursor.
     '--bind=ctrl-b:preview-page-up,ctrl-f:preview-page-down',
     '--header',
-    `${groups.length} dirs · ${rows.length} sessions · enter/double-click [+${DIR_LIMIT_STEP}]/select · ctrl-y copy · ctrl-b/f scroll · ctrl-/ preview · alt-t full/filtered`,
+    `${groups.length} dirs · ${rows.length} sessions · ${args.agents.join(',')}${args.rootCwd ? ` · cwd:${shortenCwd(args.rootCwd)}` : ''} · enter/double-click [+${DIR_LIMIT_STEP}]/select · ctrl-y copy · ctrl-b/f scroll · ctrl-/ preview · alt-t full/filtered`,
   ]
 
   if (!userPreviewWindow) {
@@ -1188,8 +2297,9 @@ async function runLauncher(args: Args) {
     const code = await fzf.exited
     if (code !== 0 || !out.trim()) exit(code)
 
-    const [sessionId, path, sessionCwd = ''] = out.trim().split('\t')
+    const [sessionId, path, sessionCwd = '', agentRaw = 'claude'] = out.trim().split('\t')
     if (!sessionId) exit(1)
+    const agent = parseAgentKind(agentRaw) || 'claude'
 
     switch (args.action) {
       case 'id':
@@ -1211,15 +2321,19 @@ async function runLauncher(args: Args) {
         console.error(`copied: ${sessionId}`)
         break
       }
-      case 'resume':
-        // cd into the session's project before launching claude —
-        // sessions are scoped to cwd, so resuming from the wrong dir
-        // creates a new empty session.
-        Bun.spawnSync(['claude', '--resume', sessionId!], {
+      case 'resume': {
+        let cmd: string[]
+        try {
+          cmd = resumeArgv(agent, sessionId!)
+        } catch (e) {
+          die((e as Error).message)
+        }
+        Bun.spawnSync(cmd, {
           cwd: sessionCwd || undefined,
           stdio: ['inherit', 'inherit', 'inherit'],
         })
         break
+      }
     }
   } finally {
     try {
@@ -1282,7 +2396,30 @@ async function runToggleMode() {
   await Bun.write(f, (await readPreviewMode()) === 'filter' ? 'full' : 'filter')
 }
 
-async function runPreview(sessionId: string, path: string, query: string) {
+async function readPreviewSession(agent: AgentKind, path: string): Promise<{ row: SessionRow; messages: TranscriptMessage[] }> {
+  const st = await stat(path)
+  if (agent === 'claude') {
+    const entries = await readAllEntries(path)
+    return { row: buildRow(entries, path, st, true), messages: claudeMessagesFromEntries(entries) }
+  }
+  if (agent === 'codex') {
+    const [entries, index] = await Promise.all([readAllEntries(path), readCodexThreadIndex()])
+    return { row: buildCodexRow(entries, path, st, true, index), messages: codexMessagesFromEntries(entries) }
+  }
+  if (agent === 'gemini') {
+    const [chat, cwd] = await Promise.all([readGeminiChat(path), geminiProjectCwd(path)])
+    return { row: buildGeminiRow(chat, path, cwd, st, true), messages: chat.messages }
+  }
+  const sessionId = fileId(path)
+  const [cwdById, historyById] = await Promise.all([readAgyLastConversationCwds(), readAgyHistoryPrompts()])
+  const data = await readAgySessionData(path, historyById.get(sessionId) || [])
+  return {
+    row: buildAgyRow(data.messages, path, cwdById.get(sessionId) || data.cwd, st, true, data.title),
+    messages: data.messages,
+  }
+}
+
+async function runPreview(sessionId: string, path: string, query: string, agent: AgentKind) {
   // fzf passes empty {1}/{2} when no row is focused (e.g. 0 matches).
   if (!sessionId || !path) {
     await writeMarkdownPreview(DIM + '(no session selected — refine your query)' + RESET)
@@ -1291,17 +2428,14 @@ async function runPreview(sessionId: string, path: string, query: string) {
   const tokens = tokenize(query)
   const mode = await readPreviewMode()
 
-  // Single read: stats + entries once, shared between row building,
-  // transcript rendering, and footer counts.
-  let st: Stats
-  let entries: Entry[]
+  let row: SessionRow
+  let messages: TranscriptMessage[]
   try {
-    ;[st, entries] = await Promise.all([stat(path), readAllEntries(path)])
+    ;({ row, messages } = await readPreviewSession(agent, path))
   } catch (e) {
     await writeMarkdownPreview(DIM + `(can't read ${path}: ${(e as Error).message})` + RESET)
     return
   }
-  const row = buildRow(entries, path, st, true)
   const out: string[] = []
 
   const modeLabel =
@@ -1310,6 +2444,7 @@ async function runPreview(sessionId: string, path: string, query: string) {
       : `${DIM}[mode:${RESET} ${GREEN}filtered${RESET}${DIM} · alt-t for full]${RESET}`
 
   const titleLine =
+    DIM + '[' + row.agentLabel + '] ' + RESET +
     BOLD + (row.title || '(untitled)') + RESET +
     (row.isAutonomous ? '  ' + DIM + '(autonomous)' + RESET : '') +
     '  ' + modeLabel
@@ -1318,16 +2453,20 @@ async function runPreview(sessionId: string, path: string, query: string) {
       (row.prRepository ? ` ${DIM}${row.prRepository}${RESET}` : '') +
       (row.prUrl ? `  ${DIM}${row.prUrl}${RESET}` : '')
     : ''
+  const summaryLine = row.summary && row.summary !== row.customTitle
+    ? `${DIM}summary:${RESET} ${clip(row.summary, 200)}`
+    : ''
   const header = [
     titleLine,
     `${DIM}id:${RESET}     ${sessionId}`,
+    `${DIM}agent:${RESET}  ${row.agentLabel}`,
     row.cwd ? `${DIM}cwd:${RESET}    ${MAGENTA}${shortenCwd(row.cwd)}${RESET}` : '',
     `${DIM}branch:${RESET} ${CYAN}${row.branch || '-'}${RESET}`,
     row.tag ? `${DIM}tag:${RESET}    ${YELLOW}#${row.tag}${RESET}` : '',
     prLine,
-    row.agentSetting ? `${DIM}agent:${RESET}  ${row.agentSetting}` : '',
-    row.customTitle ? `${DIM}custom:${RESET} ${row.customTitle}` : '',
-    row.summary ? `${DIM}sum:${RESET}    ${clip(row.summary, 200)}` : '',
+    row.agentSetting ? `${DIM}model:${RESET}  ${row.agentSetting}` : '',
+    row.customTitle ? `${DIM}title:${RESET}  ${row.customTitle}` : '',
+    summaryLine,
     `${DIM}meta:${RESET}   ${row.messageCount}msg · ${formatBytes(row.size)} · ${formatAge(row.lastActivity)} ago`,
   ]
     .filter(Boolean)
@@ -1343,10 +2482,10 @@ async function runPreview(sessionId: string, path: string, query: string) {
   let scanned = 0
   let matched = 0
 
-  for (const e of entries) {
-    if (e.type !== 'user' && e.type !== 'assistant') continue
+  for (const m of messages) {
+    if (m.role !== 'user' && m.role !== 'assistant' && m.role !== 'info') continue
     scanned++
-    const txt = extractMessageText(e)
+    const txt = m.text
     if (!txt) continue
     const isMatch = tokens.length > 0 && hasMatch(txt, tokens)
     if (isMatch) matched++
@@ -1362,9 +2501,14 @@ async function runPreview(sessionId: string, path: string, query: string) {
 
     printed++
     bytes += body.length
-    const role = e.type === 'user' ? GREEN + '▸ user' + RESET : CYAN + '▸ asst' + RESET
-    const ts = typeof e.timestamp === 'string'
-      ? DIM + ' ' + new Date(e.timestamp).toISOString().slice(11, 19) + RESET
+    const role = m.role === 'user'
+      ? GREEN + '▸ user' + RESET
+      : m.role === 'assistant'
+        ? CYAN + '▸ asst' + RESET
+        : YELLOW + '▸ info' + RESET
+    const tsMs = parseTimeMs(m.timestamp)
+    const ts = tsMs
+      ? DIM + ' ' + new Date(tsMs).toISOString().slice(11, 19) + RESET
       : ''
     out.push(`\n${role}${ts}`)
     out.push(body)
@@ -1372,6 +2516,13 @@ async function runPreview(sessionId: string, path: string, query: string) {
     if (bytes > PREVIEW_MAX_BODY) {
       out.push(DIM + `\n…truncated (>${formatBytes(PREVIEW_MAX_BODY)})` + RESET)
       break
+    }
+  }
+
+  if (printed === 0 && tokens.length === 0) {
+    out.push(DIM + '\nno readable message body was found for this session' + RESET)
+    if (row.agent === 'agy') {
+      out.push(DIM + 'agy stores some older conversations in opaque local blobs; history prompts are shown when available' + RESET)
     }
   }
 
@@ -1425,11 +2576,11 @@ export function snippetAroundMatches(text: string, tokens: string[], contextChar
 if (import.meta.main) {
   const sub = userArgs[0]
   if (sub === 'preview') {
-    const [, sessionId, path, ...queryParts] = userArgs
-    await runPreview(sessionId!, path!, queryParts.join(' '))
+    const [, sessionId, path, agentRaw, ...queryParts] = userArgs
+    await runPreview(sessionId!, path!, queryParts.join(' '), parseAgentKind(agentRaw || '') || 'claude')
   } else if (sub === 'preview-item') {
-    const [, stateFile, type, key, sessionId, path] = userArgs
-    await runPreviewItem(stateFile!, type || '', key || '', sessionId || '', path || '')
+    const [, stateFile, type, key, sessionId, path, agent] = userArgs
+    await runPreviewItem(stateFile!, type || '', key || '', sessionId || '', path || '', agent || '')
   } else if (sub === 'preview-layout') {
     await runPreviewLayout()
   } else if (sub === 'render-tree') {
