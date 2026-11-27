@@ -11,17 +11,21 @@ import {
   buildRow,
   buildCodexRow,
   buildGeminiRow,
+  buildAgyRow,
   readAllEntries,
   findClipboardArgv,
   findBatArgv,
   resumeArgv,
   resumeArgvFromTemplate,
   protobufStrings,
+  parseAgyWorkspaceUris,
+  readAgyConversationIndex,
   agyHistoryConversationId,
   agyTranscriptEntryMessages,
   agyTranscriptEntryCwd,
   VERSION,
 } from '../src/claude-code-resume.ts'
+import { Database } from 'bun:sqlite'
 import { writeFile, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -386,6 +390,108 @@ describe('multi-agent row builders', () => {
         args: { Cwd: '"/Users/me/project"' },
       }],
     })).toBe('/Users/me/project')
+  })
+
+  test('parseAgyWorkspaceUris decodes file:// URIs from JSON arrays', () => {
+    expect(parseAgyWorkspaceUris('["file:///Users/me/Code/my%20app"]')).toBe('/Users/me/Code/my app')
+    expect(parseAgyWorkspaceUris('["file:///C:/Users/me/app"]')).toBe('C:/Users/me/app')
+    expect(parseAgyWorkspaceUris('[]')).toBe('')
+    expect(parseAgyWorkspaceUris('')).toBe('')
+  })
+
+  test('readAgyConversationIndex reads conversation_summaries and FTS metadata', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'claude-code-resume-agy-'))
+    const dbPath = join(dir, 'conversation_summaries.db')
+    const db = new Database(dbPath)
+    db.run(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY,
+        title text NOT NULL DEFAULT "",
+        preview text NOT NULL DEFAULT "",
+        step_count integer NOT NULL DEFAULT 0,
+        last_modified_time datetime NOT NULL,
+        workspace_uris text NOT NULL,
+        agent_name text NOT NULL DEFAULT "",
+        parent_conversation_id text NOT NULL DEFAULT "",
+        nesting_depth integer NOT NULL DEFAULT 0,
+        app_data_dir text NOT NULL DEFAULT ""
+      )
+    `)
+    db.run(`
+      CREATE TABLE conversations_fts (
+        conversation_id text,
+        archived integer,
+        user_body text,
+        agent_body text
+      )
+    `)
+    db.run(
+      `INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        '11111111-1111-4111-8111-111111111111',
+        'Add Agy Resume Support',
+        'add agy resume',
+        12,
+        '2026-11-27 16:11:35.80679+00:00',
+        '["file:///Users/me/Code/ccresume"]',
+        'antigravity',
+        '',
+        0,
+        'antigravity-cli',
+      ],
+    )
+    db.run(
+      `INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        '22222222-2222-4222-8222-222222222222',
+        'Child Subagent',
+        '',
+        5,
+        '2026-11-27 16:10:00+00:00',
+        '["file:///Users/me/Code/ccresume"]',
+        '',
+        '11111111-1111-4111-8111-111111111111',
+        1,
+        'antigravity-cli',
+      ],
+    )
+    db.run(
+      `INSERT INTO conversations_fts VALUES (?, ?, ?, ?)`,
+      ['11111111-1111-4111-8111-111111111111', 0, 'user prompt text', 'assistant reply text'],
+    )
+    db.close()
+
+    try {
+      const index = readAgyConversationIndex(dbPath)
+      const main = index.get('11111111-1111-4111-8111-111111111111')!
+      const child = index.get('22222222-2222-4222-8222-222222222222')!
+
+      expect(main.title).toBe('Add Agy Resume Support')
+      expect(main.cwd).toBe('/Users/me/Code/ccresume')
+      expect(main.isSidechain).toBe(false)
+      expect(main.archived).toBe(false)
+      expect(main.ftsBody).toBe('user prompt text assistant reply text')
+      expect(main.lastModifiedTime).toBe(Date.parse('2026-11-27T16:11:35.80679+00:00'))
+      expect(child.isSidechain).toBe(true)
+
+      const row = buildAgyRow(
+        [],
+        '/tmp/11111111-1111-4111-8111-111111111111.db',
+        '',
+        { mtimeMs: 1_000, birthtimeMs: 500, size: 100 },
+        true,
+        '',
+        main,
+      )
+      expect(row.title).toBe('Add Agy Resume Support')
+      expect(row.cwd).toBe('/Users/me/Code/ccresume')
+      expect(row.firstPrompt).toBe('add agy resume')
+      expect(row.messageCount).toBe(12)
+      expect(row.lastActivity).toBe(Date.parse('2026-11-27T16:11:35.80679+00:00'))
+      expect(row.body).toContain('assistant reply text')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   test('buildCodexRow extracts metadata and transcript text', () => {

@@ -31,8 +31,10 @@ const PROJECTS_ROOT = join(homedir(), '.claude', 'projects')
 const CODEX_SESSIONS_ROOT = join(homedir(), '.codex', 'sessions')
 const CODEX_STATE_DB = join(homedir(), '.codex', 'state_5.sqlite')
 const CODEX_SESSION_INDEX = join(homedir(), '.codex', 'session_index.jsonl')
-const GEMINI_TMP_ROOT = join(homedir(), '.gemini', 'tmp')
-const AGY_ROOT = join(homedir(), '.gemini', 'antigravity-cli')
+const GEMINI_ROOT = join(homedir(), '.gemini')
+const GEMINI_TMP_ROOT = join(GEMINI_ROOT, 'tmp')
+const AGY_ROOT = join(GEMINI_ROOT, 'antigravity-cli')
+const AGY_SUMMARIES_DB = join(AGY_ROOT, 'conversation_summaries.db')
 const AGY_CONVERSATIONS_ROOT = join(AGY_ROOT, 'conversations')
 const AGY_BRAIN_ROOT = join(AGY_ROOT, 'brain')
 const AGY_LAST_CONVERSATIONS = join(AGY_ROOT, 'cache', 'last_conversations.json')
@@ -188,7 +190,8 @@ function parseTimeMs(v: unknown): number {
     return v > 10_000_000_000 ? v : v * 1000
   }
   if (typeof v === 'string') {
-    const ts = Date.parse(v)
+    const normalized = v.trim().replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})/, '$1T$2')
+    const ts = Date.parse(normalized)
     return Number.isNaN(ts) ? 0 : ts
   }
   return 0
@@ -845,6 +848,138 @@ function extractAgyUserRequests(text: string): string[] {
   return out
 }
 
+export type AgyConversationMeta = {
+  conversationId: string
+  title: string
+  preview: string
+  stepCount: number
+  lastModifiedTime: number
+  cwd: string
+  agentName: string
+  parentConversationId: string
+  nestingDepth: number
+  isSidechain: boolean
+  archived: boolean
+  appDataDir: string
+  ftsBody: string
+}
+
+export function parseAgyWorkspaceUris(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  let uris: unknown[]
+  try {
+    const parsed = JSON.parse(trimmed) as unknown
+    uris = Array.isArray(parsed) ? parsed : [parsed]
+  } catch {
+    uris = [trimmed]
+  }
+  for (const item of uris) {
+    if (typeof item !== 'string') continue
+    const s = item.trim()
+    if (!s) continue
+    if (s.startsWith('file://')) {
+      try {
+        const url = new URL(s)
+        let pathname = decodeURIComponent(url.pathname)
+        if (/^\/[A-Za-z]:\//.test(pathname)) pathname = pathname.slice(1)
+        if (pathname) return pathname
+      } catch {
+        const stripped = s.replace(/^file:\/\//, '')
+        if (stripped) {
+          try {
+            return decodeURIComponent(stripped)
+          } catch {
+            return stripped
+          }
+        }
+      }
+    } else if (s.startsWith('/')) {
+      return s
+    }
+  }
+  return ''
+}
+
+export function readAgyConversationIndex(dbPath = AGY_SUMMARIES_DB): Map<string, AgyConversationMeta> {
+  const out = new Map<string, AgyConversationMeta>()
+  const summaryRows = readSqliteRows<Record<string, unknown>>(
+    dbPath,
+    `select conversation_id, title, preview, step_count, last_modified_time,
+            workspace_uris, agent_name, parent_conversation_id, nesting_depth, app_data_dir
+       from conversation_summaries`,
+  )
+  for (const r of summaryRows) {
+    const conversationId = stringValue(r.conversation_id)
+    if (!conversationId) continue
+    const parentConversationId = stringValue(r.parent_conversation_id)
+    const nestingDepth = typeof r.nesting_depth === 'number' ? r.nesting_depth : 0
+    out.set(conversationId, {
+      conversationId,
+      title: stringValue(r.title),
+      preview: stringValue(r.preview),
+      stepCount: typeof r.step_count === 'number' ? r.step_count : 0,
+      lastModifiedTime: parseTimeMs(r.last_modified_time),
+      cwd: parseAgyWorkspaceUris(stringValue(r.workspace_uris)),
+      agentName: stringValue(r.agent_name),
+      parentConversationId,
+      nestingDepth,
+      isSidechain: Boolean(parentConversationId || nestingDepth > 0),
+      archived: false,
+      appDataDir: stringValue(r.app_data_dir) || 'antigravity-cli',
+      ftsBody: '',
+    })
+  }
+
+  if (out.size === 0) return out
+
+  const ftsRows = readSqliteRows<Record<string, unknown>>(
+    dbPath,
+    `select conversation_id,
+            max(archived) as archived,
+            group_concat(user_body, ' ') as user_body,
+            group_concat(agent_body, ' ') as agent_body
+       from conversations_fts
+      group by conversation_id`,
+  )
+  for (const r of ftsRows) {
+    const conversationId = stringValue(r.conversation_id)
+    const meta = out.get(conversationId)
+    if (!meta) continue
+    if (typeof r.archived === 'number' && r.archived !== 0) meta.archived = true
+    const ftsText = [stringValue(r.user_body), stringValue(r.agent_body)]
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (ftsText) meta.ftsBody = ftsText.slice(0, MAX_SEARCH_BODY)
+  }
+
+  return out
+}
+
+function agyAppRoot(appDataDir?: string): string {
+  if (!appDataDir) return AGY_ROOT
+  if (appDataDir.startsWith('/')) return appDataDir
+  return join(GEMINI_ROOT, appDataDir)
+}
+
+async function resolveAgyConversationPath(sessionId: string, appDataDir?: string): Promise<string> {
+  const root = agyAppRoot(appDataDir)
+  const candidates = [
+    join(root, 'conversations', `${sessionId}.db`),
+    join(root, 'conversations', `${sessionId}.pb`),
+    join(root, 'brain', sessionId, '.system_generated', 'logs', 'transcript.jsonl'),
+  ]
+  for (const candidate of candidates) {
+    try {
+      await stat(candidate)
+      return candidate
+    } catch {}
+  }
+  return ''
+}
+
 async function readAgyLastConversationCwds(): Promise<Map<string, string>> {
   try {
     const obj = JSON.parse(await readFile(AGY_LAST_CONVERSATIONS, 'utf8')) as unknown
@@ -1053,8 +1188,9 @@ export function agyTranscriptEntryMessages(entry: Record<string, unknown>): Tran
   return []
 }
 
-async function readAgyBrainData(sessionId: string): Promise<AgySessionData> {
-  const path = join(AGY_BRAIN_ROOT, sessionId, '.system_generated', 'logs', 'transcript.jsonl')
+async function readAgyBrainData(sessionId: string, appDataDir?: string): Promise<AgySessionData> {
+  const brainRoot = appDataDir ? join(agyAppRoot(appDataDir), 'brain') : AGY_BRAIN_ROOT
+  const path = join(brainRoot, sessionId, '.system_generated', 'logs', 'transcript.jsonl')
   let text = ''
   try {
     text = await readFile(path, 'utf8')
@@ -1084,11 +1220,37 @@ async function readAgyBrainData(sessionId: string): Promise<AgySessionData> {
   }
 }
 
-async function readAgySessionData(path: string, history: AgyHistoryPrompt[] = []): Promise<AgySessionData> {
-  const sessionId = fileId(path)
+async function readAgySessionData(
+  path: string,
+  history: AgyHistoryPrompt[] = [],
+  summary?: AgyConversationMeta,
+  forPreview = false,
+): Promise<AgySessionData> {
+  const sessionId = summary?.conversationId || fileId(path)
   const fromHistory = historyMessages(history)
-  const fromBrain = await readAgyBrainData(sessionId)
-  const fromFile = path.endsWith('.db')
+  const fromBrain = await readAgyBrainData(sessionId, summary?.appDataDir)
+  const historyCwd = history.find(item => item.cwd)?.cwd || ''
+
+  // Prefer brain transcript.jsonl when available: it is structured, fast, and
+  // avoids decoding multi-megabyte SQLite protobuf step tables.
+  if (fromBrain.messages.length > 0) {
+    const messages = mergeMessages(fromBrain.messages, fromHistory)
+    const title = summary?.title || fromBrain.title || fromHistory[0]?.text || `agy conversation ${sessionId.slice(0, 8)}`
+    const cwd = summary?.cwd || historyCwd || fromBrain.cwd || ''
+    return { messages, title, cwd }
+  }
+
+  // When scanning (not previewing) and FTS text is already indexed in
+  // conversation_summaries.db, skip decoding raw .db/.pb blobs.
+  if (!forPreview && summary?.ftsBody) {
+    const ftsMessages: TranscriptMessage[] = [{ role: 'info', text: summary.ftsBody }]
+    const messages = mergeMessages(fromHistory, ftsMessages)
+    const title = summary.title || summary.preview || fromHistory[0]?.text || `agy conversation ${sessionId.slice(0, 8)}`
+    const cwd = summary.cwd || historyCwd || ''
+    return { messages, title, cwd }
+  }
+
+  const fromFile = path.endsWith('.db') && path !== AGY_SUMMARIES_DB
     ? await agyDataFromDb(path)
     : {
         messages: [] as TranscriptMessage[],
@@ -1096,74 +1258,102 @@ async function readAgySessionData(path: string, history: AgyHistoryPrompt[] = []
         cwd: '',
       }
 
-  if (!path.endsWith('.db')) {
-    const buf = await readFile(path)
-    fromFile.messages = protobufStrings(buf, 2)
-      .filter(s => usefulAgyText(s, false))
-      .slice(0, 120)
-      .map(text => ({ role: 'info' as const, text }))
-    fromFile.cwd = agyCwdFromTexts(fromFile.messages)
+  if (path.endsWith('.pb')) {
+    try {
+      const buf = await readFile(path)
+      fromFile.messages = protobufStrings(buf, 2)
+        .filter(s => usefulAgyText(s, false))
+        .slice(0, 120)
+        .map(text => ({ role: 'info' as const, text }))
+      fromFile.cwd = agyCwdFromTexts(fromFile.messages)
+    } catch {}
   }
 
   const texts = fromFile.messages.map(m => m.text)
   const joined = texts.join('\n')
   const requests = extractAgyUserRequests(joined)
   const requestMessages = requests.map(text => ({ role: 'user' as const, text }))
-  const historyCwd = history.find(item => item.cwd)?.cwd || ''
-  const title = fromBrain.title || fromFile.title || fromHistory[0]?.text || `agy conversation ${sessionId.slice(0, 8)}`
-  const cwd = historyCwd || fromBrain.cwd || fromFile.cwd || ''
+  const title = summary?.title || fromFile.title || summary?.preview || fromHistory[0]?.text || `agy conversation ${sessionId.slice(0, 8)}`
+  const cwd = summary?.cwd || historyCwd || fromFile.cwd || ''
 
   if (requests.length > 0) {
-    return { messages: mergeMessages(fromBrain.messages, fromHistory, requestMessages, fromFile.messages), title, cwd }
+    return { messages: mergeMessages(fromHistory, requestMessages, fromFile.messages), title, cwd }
   }
-  return { messages: mergeMessages(fromBrain.messages, fromHistory, fromFile.messages), title, cwd }
+  return { messages: mergeMessages(fromHistory, fromFile.messages), title, cwd }
+}
+
+function isLikelyAgyInternalOrFilePath(p: string): boolean {
+  if (!p) return true
+  if (p.includes('/.gemini/antigravity')) return true
+  if (/\.[a-zA-Z0-9]{1,8}\.?$/.test(basename(p))) return true
+  return false
 }
 
 function agyCwdFromTexts(messages: TranscriptMessage[], fallback = ''): string {
   const text = messages.map(m => m.text).join('\n')
-  const uri = text.match(/file:\/\/(\/Users\/[^\s"<]+)/)?.[1]
-  if (uri) return decodeURIComponent(uri)
-  const plain = text.match(/(\/Users\/[^\s"<]+(?:\/[^\s"<]+)*)/)?.[1]
-  return plain || fallback
+  for (const m of text.matchAll(/file:\/\/(\/Users\/[^\s"<]+)/g)) {
+    const decoded = decodeURIComponent(m[1]!)
+    if (!isLikelyAgyInternalOrFilePath(decoded)) return decoded
+  }
+  for (const m of text.matchAll(/(\/Users\/[^\s"<]+(?:\/[^\s"<]+)*)/g)) {
+    const candidate = m[1]!
+    if (!isLikelyAgyInternalOrFilePath(candidate)) return candidate
+  }
+  return fallback
 }
 
-function buildAgyRow(
+export function buildAgyRow(
   messages: TranscriptMessage[],
   path: string,
   cachedCwd: string,
   st: Pick<Stats, 'mtimeMs' | 'birthtimeMs' | 'size'>,
   includeBody: boolean,
   titleHint = '',
+  summary?: AgyConversationMeta,
 ): SessionRow {
-  const sessionId = fileId(path)
-  const cwd = cachedCwd || agyCwdFromTexts(messages)
-  const firstPrompt = firstUserText(messages)
-  const title = compactText(titleHint || firstPrompt || `agy conversation ${sessionId.slice(0, 8)}`)
+  const sessionId = summary?.conversationId || fileId(path)
+  const cwd = summary?.cwd || cachedCwd || agyCwdFromTexts(messages)
+  const firstPrompt = firstUserText(messages) || compactText(summary?.preview || '')
+  const title = compactText(
+    summary?.title ||
+    titleHint ||
+    summary?.preview ||
+    firstPrompt ||
+    `agy conversation ${sessionId.slice(0, 8)}`,
+  )
+  const lastActivity = Math.max(
+    summary?.lastModifiedTime || 0,
+    newestTimestamp(messages, 0),
+    st.mtimeMs,
+  )
+  const body = includeBody
+    ? (transcriptBody(messages) || summary?.ftsBody || '')
+    : ''
   return {
     agent: 'agy',
     agentLabel: AGENT_LABEL.agy,
     sessionId,
     path,
-    lastActivity: st.mtimeMs,
-    created: st.birthtimeMs,
+    lastActivity,
+    created: st.birthtimeMs || lastActivity,
     size: st.size,
     title,
     branch: '',
     cwd,
     tag: '',
-    summary: '',
+    summary: summary?.preview || '',
     firstPrompt,
-    customTitle: '',
-    agentName: '',
+    customTitle: summary?.title || '',
+    agentName: summary?.agentName || '',
     agentSetting: '',
     teamName: '',
-    messageCount: messages.length,
-    isSidechain: false,
+    messageCount: messages.length || summary?.stepCount || 0,
+    isSidechain: summary?.isSidechain ?? false,
     isAutonomous: false,
     prNumber: 0,
     prUrl: '',
     prRepository: '',
-    body: includeBody ? transcriptBody(messages) : '',
+    body,
   }
 }
 
@@ -1199,11 +1389,21 @@ async function parseAgySession(
   includeBody: boolean,
   cwdById: Map<string, string>,
   historyById: Map<string, AgyHistoryPrompt[]>,
+  summary?: AgyConversationMeta,
 ): Promise<SessionRow | null> {
   try {
-    const sessionId = fileId(path)
-    const [st, data] = await Promise.all([stat(path), readAgySessionData(path, historyById.get(sessionId) || [])])
-    return buildAgyRow(data.messages, path, cwdById.get(sessionId) || data.cwd, st, includeBody, data.title)
+    const sessionId = summary?.conversationId || fileId(path)
+    const fallbackStat = {
+      mtimeMs: summary?.lastModifiedTime || 0,
+      birthtimeMs: summary?.lastModifiedTime || 0,
+      size: 0,
+    }
+    const st = path ? await stat(path).catch(() => fallbackStat) : fallbackStat
+    if (!includeBody && summary) {
+      return buildAgyRow([], path, summary.cwd || cwdById.get(sessionId) || '', st, false, summary.title, summary)
+    }
+    const data = await readAgySessionData(path, historyById.get(sessionId) || [], summary, false)
+    return buildAgyRow(data.messages, path, summary?.cwd || cwdById.get(sessionId) || data.cwd, st, includeBody, data.title, summary)
   } catch {
     return null
   }
@@ -1329,10 +1529,35 @@ async function collectRows(agents: AgentKind[], includeBody: boolean, rootCwd: s
       readAgyLastConversationCwds(),
       readAgyHistoryPrompts(),
     ])
-    const parsed = await pMap(files, Math.min(8, PARSE_CONCURRENCY), f =>
-      parseAgySession(f, includeBody, cwdById, historyById).catch(() => null),
+    const summaryIndex = readAgyConversationIndex()
+    const targets: Array<{ path: string; summary?: AgyConversationMeta }> = []
+    const seenIds = new Set<string>()
+
+    if (summaryIndex.size > 0) {
+      const topLevel = [...summaryIndex.values()].filter(s => !s.isSidechain && !s.archived)
+      const resolved = await pMap(topLevel, PARSE_CONCURRENCY, async summary => ({
+        path: (await resolveAgyConversationPath(summary.conversationId, summary.appDataDir)) || AGY_SUMMARIES_DB,
+        summary,
+      }))
+      for (const item of resolved) {
+        targets.push(item)
+        seenIds.add(item.summary.conversationId)
+      }
+    }
+
+    for (const file of files) {
+      const id = fileId(file)
+      if (!id || seenIds.has(id)) continue
+      const existing = summaryIndex.get(id)
+      if (existing && (existing.isSidechain || existing.archived)) continue
+      targets.push({ path: file, summary: existing })
+      seenIds.add(id)
+    }
+
+    const parsed = await pMap(targets, Math.min(8, PARSE_CONCURRENCY), target =>
+      parseAgySession(target.path, includeBody, cwdById, historyById, target.summary).catch(() => null),
     )
-    chunks.push(parsed.filter((r): r is SessionRow => Boolean(r && r.sessionId)))
+    chunks.push(parsed.filter((r): r is SessionRow => Boolean(r && r.sessionId && !r.isSidechain)))
   }
 
   let rows = chunks.flat()
@@ -2328,8 +2553,14 @@ async function runLauncher(args: Args) {
         } catch (e) {
           die((e as Error).message)
         }
+        let spawnCwd: string | undefined
+        if (sessionCwd) {
+          try {
+            if ((await stat(sessionCwd)).isDirectory()) spawnCwd = sessionCwd
+          } catch {}
+        }
         Bun.spawnSync(cmd, {
-          cwd: sessionCwd || undefined,
+          cwd: spawnCwd,
           stdio: ['inherit', 'inherit', 'inherit'],
         })
         break
@@ -2396,25 +2627,37 @@ async function runToggleMode() {
   await Bun.write(f, (await readPreviewMode()) === 'filter' ? 'full' : 'filter')
 }
 
-async function readPreviewSession(agent: AgentKind, path: string): Promise<{ row: SessionRow; messages: TranscriptMessage[] }> {
-  const st = await stat(path)
+async function readPreviewSession(agent: AgentKind, path: string, sessionIdHint = ''): Promise<{ row: SessionRow; messages: TranscriptMessage[] }> {
   if (agent === 'claude') {
+    const st = await stat(path)
     const entries = await readAllEntries(path)
     return { row: buildRow(entries, path, st, true), messages: claudeMessagesFromEntries(entries) }
   }
   if (agent === 'codex') {
+    const st = await stat(path)
     const [entries, index] = await Promise.all([readAllEntries(path), readCodexThreadIndex()])
     return { row: buildCodexRow(entries, path, st, true, index), messages: codexMessagesFromEntries(entries) }
   }
   if (agent === 'gemini') {
+    const st = await stat(path)
     const [chat, cwd] = await Promise.all([readGeminiChat(path), geminiProjectCwd(path)])
     return { row: buildGeminiRow(chat, path, cwd, st, true), messages: chat.messages }
   }
-  const sessionId = fileId(path)
+  const sessionId = sessionIdHint || fileId(path)
+  const summary = readAgyConversationIndex().get(sessionId)
+  const resolvedPath = path && path !== AGY_SUMMARIES_DB
+    ? path
+    : (await resolveAgyConversationPath(sessionId, summary?.appDataDir)) || path
+  const fallbackStat = {
+    mtimeMs: summary?.lastModifiedTime || 0,
+    birthtimeMs: summary?.lastModifiedTime || 0,
+    size: 0,
+  }
+  const st = resolvedPath ? await stat(resolvedPath).catch(() => fallbackStat) : fallbackStat
   const [cwdById, historyById] = await Promise.all([readAgyLastConversationCwds(), readAgyHistoryPrompts()])
-  const data = await readAgySessionData(path, historyById.get(sessionId) || [])
+  const data = await readAgySessionData(resolvedPath, historyById.get(sessionId) || [], summary, true)
   return {
-    row: buildAgyRow(data.messages, path, cwdById.get(sessionId) || data.cwd, st, true, data.title),
+    row: buildAgyRow(data.messages, resolvedPath, summary?.cwd || cwdById.get(sessionId) || data.cwd, st, true, data.title, summary),
     messages: data.messages,
   }
 }
@@ -2431,7 +2674,7 @@ async function runPreview(sessionId: string, path: string, query: string, agent:
   let row: SessionRow
   let messages: TranscriptMessage[]
   try {
-    ;({ row, messages } = await readPreviewSession(agent, path))
+    ;({ row, messages } = await readPreviewSession(agent, path, sessionId))
   } catch (e) {
     await writeMarkdownPreview(DIM + `(can't read ${path}: ${(e as Error).message})` + RESET)
     return
